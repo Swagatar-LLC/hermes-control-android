@@ -1,5 +1,6 @@
 package com.m57.hermescontrol.data.ws
 
+import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.data.model.ConnectionOperationSnapshot
 import com.m57.hermescontrol.ui.chat.TodoItem
 
@@ -34,12 +35,16 @@ sealed class WsEvent {
     ) : WsEvent()
 
     /**
-     * `message.interim`: the agent sealed one reply segment. The chat seals
-     * interim text at tool.start, so only [StreamSegmentGate] reads this event.
+     * `message.interim`: the agent sealed one reply segment before a tool call.
+     * When `alreadyStreamed` is false (the model emitted interim narration without
+     * streaming `message.delta` tokens first), `text` carries the full narration
+     * that must be sealed into the live transcript immediately.
      */
     data class MessageInterim(
         val sessionId: String?,
         val stamp: SegmentStamp?,
+        val text: String = "",
+        val alreadyStreamed: Boolean = false,
     ) : WsEvent()
 
     data class ThinkingDelta(
@@ -83,6 +88,13 @@ sealed class WsEvent {
             java.util.UUID
                 .randomUUID()
                 .toString(),
+        /**
+         * True when a host plugin paused this turn (`session.interrupt` with
+         * `resume`) and will continue the reply itself: it did not stop here.
+         */
+        val paused: Boolean = false,
+        val admissionId: String? = null,
+        val admissionOwner: DataScope? = null,
     ) : WsEvent()
 
     data class MessageDone(
@@ -176,11 +188,20 @@ sealed class WsEvent {
         val questions: List<ClarifyQuestion> = emptyList(),
         val serverRequestId: String? = null,
         val lockedAnswers: Map<String, String> = emptyMap(),
+        /** Canonical owner `clarify.request` fence: `clarify.respond` must echo it. */
+        val executionGeneration: Int? = null,
     ) : WsEvent()
 
+    /**
+     * The prompt is gone server-side: `clarify.expire` (legacy) or `clarify.settled`
+     * (canonical owner, published once the prompt resolves or ends). Both close the
+     * request for good: the client never re-shows a card for that id (#1779). [settled]
+     * marks the canonical event.
+     */
     data class ClarifyExpire(
         val clarifyId: String? = null,
         val sessionId: String? = null,
+        val settled: Boolean = false,
     ) : WsEvent()
 
     /**
@@ -330,6 +351,18 @@ sealed class WsEvent {
         val smartDenied: Boolean? = null,
         /** JSON-RPC server-request id (`srq-*`) used for the response frame. */
         val serverRequestId: String? = null,
+        /** `command` (default), or a sandbox `access` (folder) / `network` (site) request. */
+        val kind: ApprovalKind = ApprovalKind.COMMAND,
+        /** Folder path of an `access` request. */
+        val path: String? = null,
+        /** `read` or `read_write` for an `access` request. */
+        val access: String? = null,
+        /** Host of a `network` request. */
+        val host: String? = null,
+        /** Human label of the site or folder, when the sandbox supplies one. */
+        val label: String? = null,
+        /** One-line risk note shown under the card. */
+        val risk: String? = null,
     ) : WsEvent()
 
     // ── Sudo / secret requests ─────────────────────────────────────────
@@ -455,6 +488,16 @@ sealed class WsEvent {
         val data: Map<String, Any?>? = null,
     ) : WsEvent()
 
+    /**
+     * Hosted-room change push (`groups.changed`). [roomIds] null means something process-wide moved
+     * and every open room re-reads. [broadcastId] names one broadcast: the same frame can reach a
+     * client once per open socket, and a copy needs no second read.
+     */
+    data class GroupsChanged(
+        val roomIds: List<String>?,
+        val broadcastId: String?,
+    ) : WsEvent()
+
     // ── Background job completion ──────────────────────────────────────
 
     /**
@@ -515,6 +558,19 @@ sealed class WsEvent {
     data class NotificationClear(
         val key: String,
         val sessionId: String? = null,
+    ) : WsEvent()
+
+    /**
+     * `plugin.card`: a plugin posted a durable display-only card without a model turn.
+     * [directiveName] and [directiveAttrs] are optional display metadata.
+     */
+    data class PluginCard(
+        val sessionId: String?,
+        val pluginId: String,
+        val cardId: String,
+        val text: String,
+        val directiveName: String? = null,
+        val directiveAttrs: Map<String, String> = emptyMap(),
     ) : WsEvent()
 
     // ── Replay resync (internal) ──────────────────────────────────────────

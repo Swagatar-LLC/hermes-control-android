@@ -11,12 +11,10 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -35,6 +33,8 @@ import com.m57.hermescontrol.R
 import com.m57.hermescontrol.applock.AlertDialog
 import com.m57.hermescontrol.theme.LocalHermesStatusColors
 import com.m57.hermescontrol.ui.chat.ReloginUiState
+import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
+import com.m57.hermescontrol.ui.common.ExpressiveTextButton as TextButton
 
 /**
  * Secure password dialog for a pending `sudo.request` (issue #524).
@@ -55,6 +55,8 @@ fun SudoPromptDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(text = stringResource(R.string.chat_sudo_body))
                 Spacer(modifier = Modifier.height(4.dp))
+                // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                @Suppress("DEPRECATION")
                 OutlinedTextField(
                     value = password,
                     onValueChange = { password = it },
@@ -110,6 +112,8 @@ fun SecretPromptDialog(
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(text = bodyText)
                 Spacer(modifier = Modifier.height(4.dp))
+                // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                @Suppress("DEPRECATION")
                 OutlinedTextField(
                     value = secret,
                     onValueChange = { secret = it },
@@ -220,6 +224,8 @@ fun ReloginDialog(
                                 enabled = !state.busy,
                                 modifier = Modifier.fillMaxWidth(),
                             )
+                            // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                            @Suppress("DEPRECATION")
                             OutlinedTextField(
                                 value = password,
                                 onValueChange = {

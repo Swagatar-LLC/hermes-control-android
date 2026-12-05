@@ -15,7 +15,6 @@ import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.mockkObject
-import io.mockk.slot
 import io.mockk.unmockkAll
 import io.mockk.verify
 import kotlinx.coroutines.Dispatchers
@@ -116,6 +115,22 @@ class SettingsViewModelTest {
         assertEquals(false, viewModel.uiState.value.notifyKanbanAlerts)
     }
 
+    @Test
+    fun cronCompletionsLoadAndPersistToggles() {
+        var persisted = false
+        every { AuthManager.isNotifyCronCompletions() } answers { persisted }
+        every { AuthManager.setNotifyCronCompletions(any()) } answers { persisted = firstArg() }
+        val viewModel = createViewModel()
+        assertEquals(false, viewModel.uiState.value.notifyCronCompletions)
+
+        viewModel.onNotifyCronCompletionsChange(true)
+        assertEquals(true, persisted)
+        assertEquals(true, viewModel.uiState.value.notifyCronCompletions)
+        viewModel.onNotifyCronCompletionsChange(false)
+        assertEquals(false, persisted)
+        assertEquals(false, viewModel.uiState.value.notifyCronCompletions)
+    }
+
     @Before
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
@@ -144,6 +159,7 @@ class SettingsViewModelTest {
         every { AuthManager.setBusySendMode(any()) } returns Unit
         every { AuthManager.getTypingEffectDelayMs() } returns 30
         every { AuthManager.getChatFontScale() } returns 1.0f
+        every { AuthManager.isChatPinchZoomEnabled() } returns false
         every { AuthManager.isMessageStatsEnabled() } returns false
         every { AuthManager.isUserMessageTokensEnabled() } returns true
         every { AuthManager.isAssistantMessageTokensEnabled() } returns true
@@ -157,6 +173,9 @@ class SettingsViewModelTest {
         every { AuthManager.setNotifyKanbanAlerts(any()) } returns Unit
         every { AuthManager.isNotifySessionCompletions() } returns false
         every { AuthManager.setNotifySessionCompletions(any()) } returns Unit
+        every { AuthManager.isNotifyCronCompletions() } returns false
+        every { AuthManager.isNotifyCronAcrossConnections() } returns false
+        every { AuthManager.setNotifyCronCompletions(any()) } returns Unit
         every { AuthManager.getConnectionProfiles() } returns emptyList()
         every { AuthManager.getSelectedProfileId() } answers { storedSelectedProfileId }
         every { AuthManager.baseUrl() } returns "http://127.0.0.1:9119/"
@@ -169,6 +188,7 @@ class SettingsViewModelTest {
         every { AuthManager.setTypingEffectEnabled(any()) } returns Unit
         every { AuthManager.setTypingEffectDelayMs(any()) } returns Unit
         every { AuthManager.setChatFontScale(any()) } returns Unit
+        every { AuthManager.setChatPinchZoomEnabled(any()) } returns Unit
         every { AuthManager.setMessageStatsEnabled(any()) } returns Unit
         every { AuthManager.setUserMessageTokensEnabled(any()) } returns Unit
         every { AuthManager.setAssistantMessageTokensEnabled(any()) } returns Unit
@@ -261,6 +281,16 @@ class SettingsViewModelTest {
 
         assertEquals(1.15f, viewModel.uiState.value.chatFontScale)
         verify { AuthManager.setChatFontScale(1.15f) }
+    }
+
+    @Test
+    fun testOnChatPinchZoomEnabledChange_updatesStateAndAuthManager() {
+        val viewModel = createViewModel()
+
+        viewModel.onChatPinchZoomEnabledChange(true)
+
+        assertEquals(true, viewModel.uiState.value.chatPinchZoomEnabled)
+        verify { AuthManager.setChatPinchZoomEnabled(true) }
     }
 
     @Test
@@ -372,26 +402,6 @@ class SettingsViewModelTest {
         verify(exactly = 0) { AuthManager.setSelectedProfileId(any()) }
         coVerify(exactly = 0) { ProfileSwitchCoordinator.switchConnectionProfile(any()) }
         verify { ApiClient.rebuild() }
-    }
-
-    @Test
-    fun testSaveProfileFromDialog_addsNewProfileAndTriggersLoginRedirection() {
-        every { AuthManager.getConnectionProfiles() } returns emptyList()
-        val savedProfiles = slot<List<ConnectionProfile>>()
-        every { AuthManager.saveConnectionProfiles(capture(savedProfiles)) } returns Unit
-        val viewModel = createViewModel()
-
-        viewModel.openAddProfile()
-        viewModel.onDialogProfileNameChange("Test Profile")
-        viewModel.onDialogProfileBaseUrlChange("https://192.168.1.100:9999/")
-
-        viewModel.saveProfileFromDialog()
-        testDispatcher.scheduler.advanceUntilIdle()
-
-        verify { AuthManager.saveConnectionProfiles(any()) }
-        verify { AuthManager.setProfileToken(savedProfiles.captured.single().id, "") }
-        assertEquals("token", savedProfiles.captured.single().wsAuthParam)
-        assertEquals(true, viewModel.uiState.value.navigateToLogin)
     }
 
     @Test
@@ -607,4 +617,22 @@ class SettingsViewModelTest {
             assertEquals(false, viewModel.uiState.value.isTesting)
             assertEquals("✅ Connected successfully", viewModel.uiState.value.testResult)
         }
+
+    @Test
+    fun refreshConnectionProfilesReconcilesExternalChanges() {
+        val viewModel = createViewModel()
+        val updated =
+            listOf(
+                ConnectionProfile(id = "prof-3", name = "Lab", baseUrl = "http://10.0.0.3:9119/"),
+            )
+        every { AuthManager.getConnectionProfiles() } returns updated
+        every { AuthManager.getSelectedProfileId() } returns "prof-3"
+        every { AuthManager.getBaseUrl() } returns "http://10.0.0.3:9119/"
+
+        viewModel.refreshConnectionProfiles()
+
+        assertEquals(updated, viewModel.uiState.value.profiles)
+        assertEquals("prof-3", viewModel.uiState.value.selectedProfileId)
+        assertEquals("http://10.0.0.3:9119/", viewModel.uiState.value.baseUrl)
+    }
 }

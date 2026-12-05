@@ -18,11 +18,13 @@ import com.m57.hermescontrol.data.model.BusySendMode
 import com.m57.hermescontrol.data.model.PinnedModel
 import com.m57.hermescontrol.data.remote.CleartextPolicy
 import com.m57.hermescontrol.data.remote.CookieManager
+import com.m57.hermescontrol.data.remote.NativeSessionStore
 import com.m57.hermescontrol.data.remote.ServerEndpoint
 import com.m57.hermescontrol.data.remote.ServerHeaders
 import com.m57.hermescontrol.data.session.ActiveSessionHolder
 import com.m57.hermescontrol.data.tunnel.SshTunnelController
 import com.m57.hermescontrol.data.tunnel.SshTunnelStore
+import com.m57.hermescontrol.notification.NotificationEnrollmentCleanup
 import com.m57.hermescontrol.profilelock.ProfileLock
 import com.m57.hermescontrol.theme.ThemePreference
 import com.m57.hermescontrol.theme.ThemePreset
@@ -42,6 +44,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.util.UUID
 
 /**
  * Singleton that manages encrypted storage of the Hermes dashboard token
@@ -86,6 +89,9 @@ object AuthManager {
 
     private val _chatFontScaleFlow = MutableStateFlow<Float>(1.0f)
     val chatFontScaleFlow: StateFlow<Float> = _chatFontScaleFlow.asStateFlow()
+
+    private val _chatPinchZoomEnabledFlow = MutableStateFlow<Boolean>(false)
+    val chatPinchZoomEnabledFlow: StateFlow<Boolean> = _chatPinchZoomEnabledFlow.asStateFlow()
 
     private val _tokenFlow = MutableStateFlow<String?>(null)
     val tokenFlow: StateFlow<String?> = _tokenFlow.asStateFlow()
@@ -211,7 +217,11 @@ object AuthManager {
                         _serverStore = store
                         ensureDefaultProfile()
                         store.update { it.migrateConnectionAuthParam() }
+                        // Retained to preserve existing EncryptedSharedPreferences credentials.
+                        @Suppress("DEPRECATION")
                         val masterKey = MasterKeys.getOrCreate(MasterKeys.AES256_GCM_SPEC)
+
+                        @Suppress("DEPRECATION")
                         val p =
                             EncryptedSharedPreferences.create(
                                 PREFS_FILE,
@@ -221,6 +231,7 @@ object AuthManager {
                                 EncryptedSharedPreferences.PrefValueEncryptionScheme.AES256_GCM,
                             )
                         migrateLegacyDefaultIfNeeded(p)
+                        NativeSessionStore.initialize(p)
                         ServerHeaders.initialize(p)
                         // Preserve sign-in UI on a corrupt blob; transport stays fail-closed until repaired.
                         runCatching { SshTunnelStore.initialize(p) }
@@ -248,12 +259,14 @@ object AuthManager {
                         _useDynamicColorsFlow.value = state.useDynamicColors
                         _themePresetFlow.value = state.themePreset
                         _chatFontScaleFlow.value = state.chatFontScale
+                        _chatPinchZoomEnabledFlow.value = state.chatPinchZoomEnabled
                         scope.launch {
                             store.stateFlow.collect { latest ->
                                 _themePreferenceFlow.value = latest.themePreference
                                 _useDynamicColorsFlow.value = latest.useDynamicColors
                                 _themePresetFlow.value = latest.themePreset
                                 _chatFontScaleFlow.value = latest.chatFontScale
+                                _chatPinchZoomEnabledFlow.value = latest.chatPinchZoomEnabled
                                 syncCookieStoreForProfile(latest.selectedProfileId)
                             }
                         }
@@ -373,7 +386,19 @@ object AuthManager {
     fun getConnectionProfiles(): List<ConnectionProfile> = serverStore.getLatestState().connectionProfiles
 
     fun saveConnectionProfiles(profiles: List<ConnectionProfile>) {
+        val old = getConnectionProfiles()
         serverStore.update { it.copy(connectionProfiles = profiles) }
+        old.forEach { profile ->
+            val saved = profiles.firstOrNull { it.id == profile.id }
+            if (saved == null || profile.baseUrl?.trimEnd('/') != saved.baseUrl?.trimEnd('/')) {
+                retireNotificationOrigin(profile.id, saved?.baseUrl?.trimEnd('/'))
+            }
+        }
+    }
+
+    /** Append without replacing other connections that may have been edited concurrently. */
+    internal fun appendConnectionProfile(profile: ConnectionProfile) {
+        serverStore.update { it.copy(connectionProfiles = it.connectionProfiles + profile) }
     }
 
     /**
@@ -481,8 +506,32 @@ object AuthManager {
     fun setProfileToken(
         profileId: String,
         token: String?,
+    ) = storeProfileToken(profileId, token, preserveNotificationEnrollment = false)
+
+    private fun storeProfileToken(
+        profileId: String,
+        token: String?,
+        preserveNotificationEnrollment: Boolean,
     ) {
-        requirePrefs().edit().putString("token_$profileId", token).apply()
+        if (token.isNullOrBlank()) NativeSessionStore.clear(profileId)
+        val replaced =
+            synchronized(notificationEnrollmentLock) {
+                val prefs = requirePrefs()
+                val tokenKey = "token_$profileId"
+                val epochKey = "notification_epoch_$profileId"
+                val previous = prefs.getString(tokenKey, null)
+                val changed = !preserveNotificationEnrollment && !previous.isNullOrBlank() && previous != token
+                val edit = prefs.edit().putString(tokenKey, token)
+                val revokedEpoch = prefs.getString(epochKey, null).takeIf { changed || token.isNullOrBlank() }
+                if (token.isNullOrBlank()) {
+                    edit.remove(epochKey).remove("${epochKey}_origin")
+                } else if (!preserveNotificationEnrollment && previous != token) {
+                    edit.putString(epochKey, UUID.randomUUID().toString())
+                }
+                persistEnrollmentChange(prefs, edit, revokedEpoch)
+                changed
+            }
+        if (replaced && getSelectedProfileId() == profileId) invalidateAuthGeneration()
         if (getSelectedProfileId() == profileId || profileId == DEFAULT_PROFILE_ID) {
             if (token == null) ActiveSessionHolder.clear()
             // B7 (Jul 08 2026, kanban t_470): sync in-memory cachedToken
@@ -676,7 +725,15 @@ object AuthManager {
         return if (selectedId.isNullOrBlank()) tokenFor(DEFAULT_PROFILE_ID) else tokenFor(id)
     }
 
-    fun setToken(token: String?) {
+    fun setToken(token: String?) = storeToken(token, preserveNotificationEnrollment = false)
+
+    // Used only for refresh of the already authorized socket's own credential.
+    internal fun setRefreshedSocketToken(token: String) = storeToken(token, preserveNotificationEnrollment = true)
+
+    private fun storeToken(
+        token: String?,
+        preserveNotificationEnrollment: Boolean,
+    ) {
         if (token == null) {
             // #1605: revoke the old draft owner before auth advances or navigation flushes it.
             currentDataScope()?.let { ComposerDraftStore.initialized()?.clearConnection(it.connectionProfileId) }
@@ -687,12 +744,88 @@ object AuthManager {
                 ensureDefaultSelected()
                 DEFAULT_PROFILE_ID
             }
-        setProfileToken(selectedId, token)
+        storeProfileToken(selectedId, token, preserveNotificationEnrollment)
         synchronized(this) {
             cachedToken = token
             tokenInitialized = true
         }
     }
+
+    private val notificationEnrollmentLock = Any()
+    private const val RETIRED_ENROLLMENTS = "retired_notification_enrollments"
+
+    private fun persistEnrollmentChange(
+        prefs: SharedPreferences,
+        edit: SharedPreferences.Editor,
+        retired: String?,
+    ) {
+        if (retired != null) {
+            edit.putStringSet(
+                RETIRED_ENROLLMENTS,
+                prefs.getStringSet(RETIRED_ENROLLMENTS, emptySet()).orEmpty() + retired,
+            )
+        }
+        edit.apply()
+        if (retired != null) NotificationEnrollmentCleanup.wake()
+    }
+
+    internal fun retiredNotificationEnrollments(): Set<String> =
+        synchronized(notificationEnrollmentLock) {
+            requirePrefs().getStringSet(RETIRED_ENROLLMENTS, emptySet()).orEmpty().toSet()
+        }
+
+    internal fun acknowledgeRetiredNotificationEnrollment(epoch: String) {
+        synchronized(notificationEnrollmentLock) {
+            val prefs = requirePrefs()
+            prefs.edit().putStringSet(RETIRED_ENROLLMENTS, retiredNotificationEnrollments() - epoch).apply()
+        }
+    }
+
+    private fun retireNotificationOrigin(
+        profileId: String,
+        nextOrigin: String?,
+    ) {
+        if (initializationState.value != InitializationState.Ready) return
+        synchronized(notificationEnrollmentLock) {
+            val prefs = requirePrefs()
+            val key = "notification_epoch_$profileId"
+            val epoch = prefs.getString(key, null) ?: return
+            val origin = prefs.getString("${key}_origin", null)
+            if (origin == null || origin == nextOrigin) return
+            persistEnrollmentChange(prefs, prefs.edit().remove(key).remove("${key}_origin"), epoch)
+        }
+    }
+
+    /**
+     * An enrollment is local and is never a substitute for gateway authorization.
+     * Existing signed-in profiles get one on first use. Endpoints are checked independently
+     * so a saved profile cannot borrow its former origin's rows after an edit.
+     */
+    internal fun notificationEnrollment(owner: DataScope): String? =
+        synchronized(notificationEnrollmentLock) {
+            if (initializationState.value != InitializationState.Ready) return@synchronized null
+            val configuredEndpoint =
+                if (getSelectedProfileId() == owner.connectionProfileId) {
+                    getBaseUrl()
+                } else {
+                    getConnectionProfiles().firstOrNull { it.id == owner.connectionProfileId }?.baseUrl
+                }
+            if (configuredEndpoint?.trimEnd('/') != owner.baseUrl.trimEnd('/')) return@synchronized null
+            val prefs = requirePrefs()
+            if (prefs.getString("token_${owner.connectionProfileId}", null).isNullOrBlank()) return@synchronized null
+            val key = "notification_epoch_${owner.connectionProfileId}"
+            val endpointKey = "${key}_origin"
+            val endpoint = owner.baseUrl.trimEnd('/')
+            val existing = prefs.getString(key, null)
+            if (existing != null && prefs.getString(endpointKey, null) == endpoint) return@synchronized existing
+            UUID.randomUUID().toString().also {
+                persistEnrollmentChange(
+                    prefs,
+                    prefs.edit().putString(key, it).putString(endpointKey, endpoint),
+                    existing,
+                )
+            }
+        }
 
     // ── Server endpoint ──────────────────────────────────────────────────
 
@@ -762,6 +895,7 @@ object AuthManager {
                 connectionProfiles = profiles,
             )
         }
+        retireNotificationOrigin(selectedId, normalized.trimEnd('/'))
     }
 
     /** Convenience accessors for the resolved host/port (WebSocket + chat). */
@@ -942,6 +1076,26 @@ object AuthManager {
         serverStore.update { it.copy(notifySessionCompletions = enabled) }
     }
 
+    fun isNotifyCronAcrossConnections(): Boolean = serverStore.getLatestState().notifyCronAcrossConnections
+
+    fun setNotifyCronAcrossConnections(enabled: Boolean) {
+        serverStore.update { it.copy(notifyCronAcrossConnections = enabled) }
+    }
+
+    fun isNotifyCronCompletions(): Boolean = serverStore.getLatestState().notifyCronCompletions
+
+    fun cronNotificationRevision(): String = serverStore.getLatestState().cronNotificationRevision
+
+    fun setNotifyCronCompletions(enabled: Boolean) {
+        serverStore.update {
+            if (it.notifyCronCompletions == enabled) {
+                it
+            } else {
+                it.copy(notifyCronCompletions = enabled, cronNotificationRevision = UUID.randomUUID().toString())
+            }
+        }
+    }
+
     // ── Chat Font Scale (issue #1004) ───────────────────────────────────
 
     fun getChatFontScale(): Float = serverStore.getLatestState().chatFontScale
@@ -949,6 +1103,14 @@ object AuthManager {
     fun setChatFontScale(scale: Float) {
         serverStore.update { it.copy(chatFontScale = scale) }
         _chatFontScaleFlow.value = scale
+    }
+
+    /** Whether a two-finger pinch steps the chat text size (Settings → Chat). */
+    fun isChatPinchZoomEnabled(): Boolean = serverStore.getLatestState().chatPinchZoomEnabled
+
+    fun setChatPinchZoomEnabled(enabled: Boolean) {
+        serverStore.update { it.copy(chatPinchZoomEnabled = enabled) }
+        _chatPinchZoomEnabledFlow.value = enabled
     }
 
     // ── In-app update check (issue #867) ─────────────────────────────────

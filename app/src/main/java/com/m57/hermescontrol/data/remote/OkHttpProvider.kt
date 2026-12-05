@@ -1,5 +1,6 @@
 package com.m57.hermescontrol.data.remote
 
+import com.m57.hermescontrol.BuildConfig
 import com.m57.hermescontrol.data.tunnel.SshTunnelDns
 import com.m57.hermescontrol.data.tunnel.SshTunnelInterceptor
 import com.m57.hermescontrol.data.tunnel.SshTunnelProxySelector
@@ -28,6 +29,8 @@ object OkHttpProvider {
      */
     private fun resolveCookieJar(): okhttp3.CookieJar = CookieManager.cookieJar
 
+    internal val nativeSessionInterceptor = NativeSessionInterceptor(refreshClient = { probe.nativeAuthClient() })
+
     // Base client: connection pool + sensible defaults.
     // Lazily built so the shared CookieJar is only resolved at first use
     // (after CookieManager.initialize), not during object construction.
@@ -43,12 +46,16 @@ object OkHttpProvider {
             .socketFactory(SshTunnelSocketFactory)
             .proxySelector(SshTunnelProxySelector)
             .addInterceptor(SshTunnelInterceptor)
+            .addInterceptor(nativeSessionInterceptor)
             .cookieJar(resolveCookieJar())
             .addNetworkInterceptor(ServerHeadersInterceptor())
+            .addNetworkInterceptor(nativeSessionNetworkInterceptor)
             .connectionPool(connectionPool)
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
+            // The Play build must never switch to HTTP without the user choosing an HTTP URL.
+            .followSslRedirects(!BuildConfig.PLAY_DISTRIBUTION)
             .retryOnConnectionFailure(true)
             .build()
     }
@@ -69,6 +76,7 @@ object OkHttpProvider {
         base
             .newBuilder()
             .cookieJar(resolveCookieJar())
+            .apply { interceptors().remove(nativeSessionInterceptor) }
             .readTimeout(0, TimeUnit.MILLISECONDS)
             // A pong may arrive up to one interval late; keep this equal to the app heartbeat's stale limit.
             .pingInterval(ConnectionHealth.STALE_THRESHOLD_MS, TimeUnit.MILLISECONDS)

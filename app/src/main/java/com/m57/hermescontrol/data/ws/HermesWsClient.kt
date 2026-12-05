@@ -2,12 +2,17 @@ package com.m57.hermescontrol.data.ws
 
 import android.util.Log
 import androidx.annotation.VisibleForTesting
+import com.m57.hermescontrol.BuildConfig
 import com.m57.hermescontrol.data.local.AuthManager
+import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.data.remote.OkHttpProvider
 import com.m57.hermescontrol.data.session.ActiveSessionHolder
 import com.m57.hermescontrol.data.ws.contract.ClientCapabilitiesParams
+import com.m57.hermescontrol.data.ws.contract.PromptImageRef
 import com.m57.hermescontrol.data.ws.contract.RpcMethod
 import com.m57.hermescontrol.data.ws.contract.RpcMethods
+import com.m57.hermescontrol.notification.DetachedReplyAdmissions
+import com.m57.hermescontrol.notification.ReplyAdmissionKey
 import com.m57.hermescontrol.profilelock.ProfileLock
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -62,8 +67,33 @@ object HermesWsClient {
     val events: SharedFlow<WsEvent> = parsedEvents.asSharedFlow()
 
     private fun emitParsed(event: WsEvent) {
-        parsedEvents.tryEmit(event)
+        val enriched =
+            if (event is WsEvent.MessageComplete && !event.paused &&
+                event.admissionId != null && event.sessionId != null
+            ) {
+                val owner = AuthManager.currentDataScope()
+                if (owner != null) {
+                    val sessionId = event.storedSessionId ?: event.sessionId
+                    val key = ReplyAdmissionKey(owner, sessionId, event.admissionId)
+                    DetachedReplyAdmissions.process.recordLiveCompletion(key, event.completionId)
+                    event.copy(admissionOwner = owner)
+                } else {
+                    event
+                }
+            } else {
+                event
+            }
+        parsedEvents.tryEmit(enriched)
     }
+
+    private fun detachedAdmissionOwner() =
+        if (AuthManager.initializationState.value == AuthManager.InitializationState.Ready &&
+            AuthManager.isNotifySessionCompletions() && !ProfileLock.isLocked
+        ) {
+            AuthManager.currentDataScope()
+        } else {
+            null
+        }
 
     private val connectionHealth =
         ConnectionHealth(
@@ -90,6 +120,18 @@ object HermesWsClient {
             onReplayFailure = { sid, e -> Log.w(TAG, "Replay failed for session $sid: ${e.message}") },
         )
 
+    private val presence =
+        ClientPresenceReporter(clock = System::currentTimeMillis, send = { params ->
+            runCatching {
+                send(
+                    RpcMethods.CLIENT_ACTIVITY.name,
+                    rpcChannel.encodeParams(RpcMethods.CLIENT_ACTIVITY, params),
+                    onSent = { id -> rpcChannel.registerQuietRequest(id) },
+                    queueIfDisconnected = false,
+                )
+            }
+        })
+
     internal val rpcChannel: RpcChannel =
         RpcChannel(
             scope = wsScope,
@@ -106,6 +148,9 @@ object HermesWsClient {
             logParseFailure = { e -> Log.e(TAG, "Failed to parse message: ${e.javaClass.simpleName}") },
             decorateParams = { method, params -> WsProfileParams.decorate(method, params) },
             createSourceHost = { AuthManager.baseUrlFlow.value },
+            logQuietRefusal = { Log.i(TAG, "client hello/activity refused: $it") },
+            detachedAdmissions = DetachedReplyAdmissions.process,
+            detachedAdmissionOwner = ::detachedAdmissionOwner,
         )
 
     private val transport: WsTransport =
@@ -162,6 +207,15 @@ object HermesWsClient {
             events.filterIsInstance<WsEvent.ChangeEvent>().collect { ChangeEventHub.emit(it) }
         }
         wsScope.launch {
+            rpcChannel.clientActivity.collect { presence.setSupported(it) }
+        }
+        wsScope.launch {
+            ActiveSessionHolder.activeSessionId.collect { presence.setSessions(listOfNotNull(it)) }
+        }
+        wsScope.launch {
+            events.filterIsInstance<WsEvent.GroupsChanged>().collect { ChangeEventHub.emit(it) }
+        }
+        wsScope.launch {
             events.collect { event ->
                 if (event is WsEvent.GatewayReady) {
                     runCatching {
@@ -172,6 +226,18 @@ object HermesWsClient {
                                 ClientCapabilitiesParams(serverRequests = true),
                             ),
                             onSent = { id -> rpcChannel.registerCapabilityRequest(id) },
+                            queueIfDisconnected = false,
+                        )
+                    }
+                    // Its own call, so an older backend refuses only the hello and keeps server_requests.
+                    runCatching {
+                        send(
+                            RpcMethods.CLIENT_CAPABILITIES.name,
+                            rpcChannel.encodeParams(
+                                RpcMethods.CLIENT_CAPABILITIES,
+                                ClientCapabilitiesParams(client = clientIdentity(BuildConfig.VERSION_NAME)),
+                            ),
+                            onSent = { id -> rpcChannel.registerQuietRequest(id) },
                             queueIfDisconnected = false,
                         )
                     }
@@ -188,13 +254,25 @@ object HermesWsClient {
     /** True once this connection's `client.capabilities` reply advertised `canonical_clarify_batch`. */
     val canonicalClarifyBatch: Boolean get() = rpcChannel.canonicalClarifyBatch
 
+    /** True once this connection's `gateway.ready` advertised a canonical session authority. */
+    val sessionAuthority: Boolean get() = rpcChannel.sessionAuthority
+
     @VisibleForTesting
     val isConnected: Boolean get() = transport.isConnected
 
     /** Socket generation; server-request ids are only valid on the socket that delivered them. */
     internal val connectionGeneration: Int get() = transport.currentGeneration
 
-    fun setAppForeground(foreground: Boolean) = transport.setAppForeground(foreground)
+    fun setAppForeground(foreground: Boolean) {
+        presence.setForeground(foreground)
+        transport.setAppForeground(foreground)
+    }
+
+    /** Any touch or key in the app; feeds `client.activity` idle time. */
+    fun noteUserInteraction() = presence.onInteraction()
+
+    /** Whether the app may post notifications, reported as `can_alert`. */
+    fun setCanAlert(canAlert: Boolean) = presence.setCanAlert(canAlert)
 
     fun acquireExternalActivityConnectionLease() = transport.acquireExternalActivityConnectionLease()
 
@@ -265,6 +343,59 @@ object HermesWsClient {
         suppressErrorEvent: Boolean = false,
     ): R = rpcChannel.awaitResult(method, requestTyped(method, params, timeoutMs, suppressErrorEvent))
 
+    internal suspend fun <P, R> callOnSocket(
+        method: RpcMethod<P, R>,
+        params: P,
+        expectedOwner: DataScope,
+        expectedGeneration: Int,
+        timeoutMs: Long = REQUEST_TIMEOUT_MS,
+        suppressErrorEvent: Boolean = false,
+    ): R =
+        rpcChannel.awaitResult(
+            method,
+            requestTypedOnSocket(
+                method = method,
+                params = params,
+                expectedOwner = expectedOwner,
+                expectedGeneration = expectedGeneration,
+                timeoutMs = timeoutMs,
+                suppressErrorEvent = suppressErrorEvent,
+            ),
+        )
+
+    private fun <P, R> requestTypedOnSocket(
+        method: RpcMethod<P, R>,
+        params: P,
+        expectedOwner: DataScope,
+        expectedGeneration: Int,
+        timeoutMs: Long = REQUEST_TIMEOUT_MS,
+        suppressErrorEvent: Boolean = false,
+    ): CompletableDeferred<Any?> {
+        val encodedParams = rpcChannel.encodeParams(method, params)
+        return rpcChannel.requestOnSocket(
+            method = method.name,
+            params = encodedParams,
+            timeoutMs = timeoutMs,
+            suppressErrorEvent = suppressErrorEvent,
+        ) { rpcMethod, rpcParams, onSent ->
+            if (AuthManager.currentDataScope() != expectedOwner) {
+                throw HermesRpcException("Socket owner changed")
+            }
+            if (!ProfileLock.allowsRpc(rpcMethod, rpcParams)) throw HermesRpcException(PROFILE_LOCKED_MESSAGE)
+            val request = rpcChannel.createRequest(rpcMethod, rpcParams)
+            try {
+                transport.sendOnConnectedSocket(
+                    request = request,
+                    expectedGeneration = expectedGeneration,
+                    onSent = onSent,
+                )
+            } catch (t: Throwable) {
+                rpcChannel.forgetDetachedAdmission(request.id)
+                throw t
+            }
+        }
+    }
+
     fun rejectAllPending(
         error: HermesRpcException =
             HermesRpcException("Connection lost — request cancelled"),
@@ -274,6 +405,22 @@ object HermesWsClient {
         id: String,
         result: JsonElement,
     ): Boolean = rpcChannel.respondToServerRequest(id, result)
+
+    internal fun respondToServerRequestOnSocket(
+        id: String,
+        result: JsonElement,
+        owner: DataScope,
+        generation: Int,
+    ): Boolean =
+        synchronized(outboundLock) {
+            if (AuthManager.currentDataScope() != owner ||
+                transport.currentGeneration != generation ||
+                !transport.scopeMatchesBoundSocket()
+            ) {
+                return@synchronized false
+            }
+            rpcChannel.respondToServerRequest(id, result)
+        }
 
     fun respondToServerRequestError(
         id: String,
@@ -315,6 +462,23 @@ object HermesWsClient {
         queued: Boolean = false,
     ): String = transport.sendMessage(sessionId, text, onSent, queued)
 
+    fun sendMessage(
+        sessionId: String,
+        text: String,
+        onSent: ((String) -> Unit)?,
+        queued: Boolean,
+        submissionId: String,
+    ): String = transport.sendMessage(sessionId, text, onSent, queued, submissionId = submissionId)
+
+    fun sendMessageWithImages(
+        sessionId: String,
+        text: String,
+        attachments: List<PromptImageRef>,
+        onSent: ((String) -> Unit)? = null,
+        queued: Boolean = false,
+        submissionId: String? = null,
+    ): String = transport.sendMessage(sessionId, text, onSent, queued, attachments, submissionId)
+
     fun sendRedirect(
         sessionId: String,
         text: String,
@@ -332,6 +496,9 @@ object HermesWsClient {
 
     @VisibleForTesting
     internal fun clearSeqWatermarks() = replayTracker.clearSeqWatermarks()
+
+    /** Stops replaying these deleted sessions after a reconnect (see [ReplayTracker.forget]). */
+    fun forgetDeletedSessions(sessionIds: Set<String>) = replayTracker.forget(sessionIds)
 
     @VisibleForTesting
     internal fun isReplayInFlight(): Boolean = replayTracker.isReplayInFlight()

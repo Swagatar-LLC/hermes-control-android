@@ -1,12 +1,14 @@
 package com.m57.hermescontrol.ui.channels.components
 
 import android.content.ClipData
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ContentCopy
@@ -15,12 +17,8 @@ import androidx.compose.material.icons.filled.QrCode
 import androidx.compose.material.icons.filled.RadioButtonChecked
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -48,6 +46,10 @@ import com.m57.hermescontrol.ui.common.ManageableToggle
 import com.m57.hermescontrol.ui.common.StatusBadge
 import com.m57.hermescontrol.ui.common.StatusBadgeType
 import kotlinx.coroutines.launch
+import com.m57.hermescontrol.ui.common.ExpressiveButton as Button
+import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
+import com.m57.hermescontrol.ui.common.ExpressiveIconButton as IconButton
+import com.m57.hermescontrol.ui.common.ExpressiveOutlinedButton as OutlinedButton
 
 private data class PlatformStateInfo(
     val label: String,
@@ -59,6 +61,10 @@ private fun platformStateInfo(state: String): PlatformStateInfo =
     when (state) {
         "connected" -> {
             PlatformStateInfo("Connected", StatusBadgeType.SUCCESS, Icons.Filled.CheckCircle)
+        }
+
+        "connecting" -> {
+            PlatformStateInfo("Connecting", StatusBadgeType.INFO, Icons.Filled.Refresh)
         }
 
         "pending_restart" -> {
@@ -78,7 +84,7 @@ private fun platformStateInfo(state: String): PlatformStateInfo =
         }
 
         "not_configured" -> {
-            PlatformStateInfo("Not configured", StatusBadgeType.NEUTRAL, Icons.Filled.RadioButtonChecked)
+            PlatformStateInfo("Needs setup", StatusBadgeType.NEUTRAL, Icons.Filled.RadioButtonChecked)
         }
 
         "disabled" -> {
@@ -105,6 +111,7 @@ internal fun PlatformCard(
     onSave: (MessagingPlatformUpdate) -> Unit,
     onRemove: () -> Unit,
     onStartOnboarding: () -> Unit,
+    highlighted: Boolean = false,
 ) {
     var showConfigureForm by remember { mutableStateOf(false) }
     var showRemoveConfirm by remember { mutableStateOf(false) }
@@ -112,6 +119,27 @@ internal fun PlatformCard(
     val scope = rememberCoroutineScope()
     val stateInfo = platformStateInfo(platform.state)
     val statusColors = LocalHermesStatusColors.current
+    val relayChip = relayChipFor(platform)
+    // A relay row's state is the relay's decision, so the chip names the relay (issue #461).
+    val relayManaged = relayChip == RelayChip.VIA_RELAY || relayChip == RelayChip.MANAGED_BY_RELAY
+    val relayLabel =
+        when (relayChip) {
+            RelayChip.VIA_RELAY -> {
+                stringResource(R.string.channels_relay_via)
+            }
+
+            RelayChip.MANAGED_BY_RELAY -> {
+                stringResource(R.string.channels_relay_managed)
+            }
+
+            else -> {
+                when (platform.state) {
+                    "connecting" -> stringResource(R.string.channels_state_connecting)
+                    "not_configured" -> stringResource(R.string.channels_state_needs_setup)
+                    else -> stateInfo.label
+                }
+            }
+        }
     val iconTint =
         when (stateInfo.statusBadgeType) {
             StatusBadgeType.SUCCESS -> statusColors.success
@@ -122,27 +150,56 @@ internal fun PlatformCard(
         }
 
     ManageableItemCard(
+        modifier =
+            if (highlighted) {
+                Modifier.border(2.dp, MaterialTheme.colorScheme.primary, RoundedCornerShape(12.dp))
+            } else {
+                Modifier
+            },
         title = platform.name,
         subtitle = platform.description?.takeIf { it.isNotBlank() },
         badges = {
-            Icon(
-                imageVector = stateInfo.icon,
-                contentDescription = null,
-                tint = iconTint,
-                modifier = Modifier.size(16.dp),
-            )
+            if (!relayManaged) {
+                Icon(
+                    imageVector = stateInfo.icon,
+                    contentDescription = null,
+                    tint = iconTint,
+                    modifier = Modifier.size(16.dp),
+                )
+            }
             StatusBadge(
-                text = stateInfo.label,
-                status = stateInfo.statusBadgeType,
+                text = relayLabel,
+                status = if (relayManaged) StatusBadgeType.NEUTRAL else stateInfo.statusBadgeType,
             )
+            if (relayChip == RelayChip.SHARED_BOT_ONLY) {
+                StatusBadge(
+                    text = stringResource(R.string.channels_relay_shared_bot),
+                    status = StatusBadgeType.NEUTRAL,
+                )
+            }
         },
         toggle =
-            ManageableToggle(
-                checked = platform.enabled,
-                onCheckedChange = onToggle,
-                busy = isToggling,
-            ),
+            if (relayChip == RelayChip.VIA_RELAY) {
+                // The relay never runs this direct adapter, so a switch here would lie.
+                null
+            } else {
+                ManageableToggle(
+                    checked = platform.enabled,
+                    onCheckedChange = onToggle,
+                    busy = isToggling,
+                    // The gateway switches this off at every start; it is not the user's setting.
+                    enabled = !platform.disabledByRelay,
+                )
+            },
         body = {
+            if (relayChip == RelayChip.MANAGED_BY_RELAY) {
+                Text(
+                    text = stringResource(R.string.channels_relay_managed_note, platform.name),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
             platform.ingressUrl?.takeIf { it.isNotBlank() }?.let { ingressUrl ->
                 Text(
                     text = stringResource(R.string.channels_ingress_url),
@@ -186,7 +243,7 @@ internal fun PlatformCard(
                 )
             }
 
-            if (platform.id == "telegram" && !platform.configured) {
+            if (platform.id == "telegram" && !platform.configured && !relayManaged) {
                 Button(
                     onClick = onStartOnboarding,
                 ) {
@@ -203,7 +260,7 @@ internal fun PlatformCard(
                 }
             }
 
-            if (showConfigureForm) {
+            if (showConfigureForm && relayChip != RelayChip.VIA_RELAY) {
                 ConfigureForm(
                     platform = platform,
                     onSave = onSave,
@@ -229,18 +286,20 @@ internal fun PlatformCard(
                 )
             }
 
-            Button(
-                onClick = { showConfigureForm = !showConfigureForm },
-            ) {
-                Text(
-                    text =
-                        if (showConfigureForm) {
-                            stringResource(R.string.action_cancel)
-                        } else {
-                            stringResource(R.string.channels_action_configure)
-                        },
-                    style = MaterialTheme.typography.labelSmall,
-                )
+            if (relayChip != RelayChip.VIA_RELAY) {
+                Button(
+                    onClick = { showConfigureForm = !showConfigureForm },
+                ) {
+                    Text(
+                        text =
+                            if (showConfigureForm) {
+                                stringResource(R.string.action_cancel)
+                            } else {
+                                stringResource(R.string.channels_action_configure)
+                            },
+                        style = MaterialTheme.typography.labelSmall,
+                    )
+                }
             }
 
             HermesTooltip(stringResource(R.string.platform_disconnect_desc)) {

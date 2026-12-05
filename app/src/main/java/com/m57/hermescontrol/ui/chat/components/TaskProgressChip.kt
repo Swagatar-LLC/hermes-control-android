@@ -16,7 +16,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChevronRight
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -25,16 +24,20 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.m57.hermescontrol.R
 import com.m57.hermescontrol.data.model.ProcessInfo
 import com.m57.hermescontrol.ui.chat.SubagentIndicator
 import com.m57.hermescontrol.ui.chat.TodoItem
+import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
 
 /**
  * Compact, glanceable progress strip shown above the chat timeline while work is
@@ -63,6 +66,7 @@ internal fun TaskProgressChip(
         exit = shrinkVertically() + fadeOut(),
     ) {
         val display = computeChipDisplay(todos, indicators, processes)
+        val layoutDirection = LocalLayoutDirection.current
         val label =
             buildString {
                 if (display.hasTodos) {
@@ -137,7 +141,13 @@ internal fun TaskProgressChip(
                     imageVector = Icons.Filled.ChevronRight,
                     contentDescription = stringResource(R.string.task_progress_open_details),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
-                    modifier = Modifier.size(18.dp),
+                    modifier =
+                        Modifier
+                            .size(18.dp)
+                            .scale(
+                                scaleX = if (layoutDirection == LayoutDirection.Rtl) -1f else 1f,
+                                scaleY = 1f,
+                            ),
                 )
             }
         }

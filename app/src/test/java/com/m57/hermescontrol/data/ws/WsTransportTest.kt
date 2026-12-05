@@ -2,6 +2,7 @@ package com.m57.hermescontrol.data.ws
 
 import android.util.Log
 import com.m57.hermescontrol.data.local.AuthManager
+import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.data.remote.NetworkMonitor
 import com.m57.hermescontrol.data.session.ActiveSessionHolder
 import com.m57.hermescontrol.data.ws.contract.SessionEventsSinceResult
@@ -15,6 +16,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -32,6 +34,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -153,6 +156,27 @@ class WsTransportTest {
         ActiveSessionHolder.clear()
         unmockkAll()
     }
+
+    @Test
+    fun drainToleratesLastHandshakeCompletingDuringSnapshot() =
+        runTest {
+            val transport = Fixture(this, testJson).transport
+            val handshake = Job()
+            val tracked = ConcurrentHashMap.newKeySet<Job>().apply { add(handshake) }
+            handshake.invokeOnCompletion { tracked.remove(handshake) }
+            val jobs =
+                object : AbstractSet<Job>() {
+                    // Finish the job between the size read and iterator creation, as in CI.
+                    override val size: Int get() = tracked.size.also { handshake.complete() }
+
+                    override fun iterator(): Iterator<Job> = tracked.iterator()
+                }
+
+            transport.awaitOpenSocketIdleForTest(jobs)
+
+            assertTrue(handshake.isCompleted)
+            assertTrue(tracked.isEmpty())
+        }
 
     @Test
     fun sendAcceptCallbackRunsUnderOutboundLockAfterSocketAccept() =
@@ -287,6 +311,25 @@ class WsTransportTest {
             verify(exactly = 0) { staleSocket.send(any<String>()) }
             assertEquals(currentSocket, fixture.transport.webSocketForTest)
             assertEquals(1, fixture.transport.messageQueueForTest.size)
+        }
+
+    @Test
+    fun incomingFrameFromPreviousSignInIsNotParsedBeforeSocketClose() =
+        runTest {
+            val fixture = Fixture(this, testJson)
+            val original = DataScope("gateway", "https://example.test", "default", 1)
+            val socket = mockk<WebSocket>()
+            fixture.transport.connectionGenerationForTest.set(1)
+            fixture.transport.webSocketForTest = socket
+            val listener = fixture.transport.createListenerForTest(1, original)
+
+            every { AuthManager.currentDataScope() } returns original.copy(inMemoryAuthGeneration = 2L)
+            listener.onMessage(socket, "old sign-in frame")
+            assertTrue(fixture.rawMessages.isEmpty())
+
+            every { AuthManager.currentDataScope() } returns original
+            listener.onMessage(socket, "current frame")
+            assertEquals(listOf("current frame"), fixture.rawMessages)
         }
 
     @Test

@@ -1,15 +1,18 @@
-A native Android companion app for Hermes Agent — the open-source, multi-platform AI assistant by Nous Research.
+Hermes Mobile is a native Android app for Hermes Agent, the open source AI agent by Nous Research. It connects to the Hermes dashboard on your computer or server, so you can talk to your agent and check on it from your phone.
 
-Manage your Hermes agent directly from your phone over your trusted LAN, without needing to pull out a laptop or switch to another messaging platform.
+What you can do:
+• Chat with your agent, send photos, files, and voice notes, and answer approval prompts
+• Reply straight from notifications
+• Switch models and providers, and manage profiles, skills, plugins, and toolsets
+• Create and edit cron jobs
+• Stream and filter live logs, check usage analytics, and edit environment keys
+• See the status of the gateway, MCP servers, and messaging channels
+• Track tasks on Kanban boards and browse past sessions
+• Lock the app with your fingerprint or screen lock, or keep a shared phone on one profile
+• Pick one of seven themes, or use Material You colors on Android 12+
 
-Features:
-• Real-time chat via WebSocket with markdown rendering
-• Switch between AI models and providers on the fly
-• Monitor system logs with filtering
-• Manage profiles and settings
-• Pull-to-refresh for live updates
-• Notification support for incoming messages
-• Material You dynamic theming (Android 12+)
-• Works entirely on your trusted LAN — no internet required
+It works on your home network, and over the internet when the dashboard is behind HTTPS. The app also supports client certificates (mTLS), private certificate authorities, Cloudflare Access, and a built-in SSH tunnel. Chat history and saved credentials are encrypted on the phone.
 
-All network communication uses cleartext HTTP/WebSocket by design, since the app is intended for trusted local networks only.
+You need Hermes Agent with its dashboard running (hermes dashboard). Setup guide: https://github.com/Hy4ri/hermes-mobile/wiki/Connecting-to-Hermes
+
+If the app is useful to you, you can support it on Ko-fi: https://ko-fi.com/m_5_7

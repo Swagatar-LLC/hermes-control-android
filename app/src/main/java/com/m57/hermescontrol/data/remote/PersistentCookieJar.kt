@@ -97,8 +97,27 @@ class PersistentCookieJar(
         url: HttpUrl,
         cookies: List<Cookie>,
     ) {
+        saveToScope(currentServerId.get(), url, cookies, url.host in trustedHosts())
+    }
+
+    /** Seed a freshly generated profile ID before switching the live cookie scope. */
+    internal fun stageNewProfile(
+        profileId: String,
+        url: HttpUrl,
+        cookies: List<Cookie>,
+    ) {
         if (cookies.isEmpty()) return
-        val serverId = currentServerId.get()
+        saveToScope(profileId, url, cookies, trustedHost = true)
+        loadedScopes.add(profileId)
+    }
+
+    private fun saveToScope(
+        serverId: String,
+        url: HttpUrl,
+        cookies: List<Cookie>,
+        trustedHost: Boolean,
+    ) {
+        if (cookies.isEmpty()) return
         val hostKey = url.host
         val bucket =
             cache
@@ -120,7 +139,7 @@ class PersistentCookieJar(
         // though the WebSocket (dialed on the current host) keeps working.
         // GHSA-2h88-cr8p-qm6g: only a configured server host may feed the wildcard bucket.
         // A third-party host (image CDN, ...) can name a cookie like the session cookie.
-        val sessionCookies = if (hostKey in trustedHosts()) cookies.filter { isSessionCookie(it) } else emptyList()
+        val sessionCookies = if (trustedHost) cookies.filter { isSessionCookie(it) } else emptyList()
         if (sessionCookies.isNotEmpty()) {
             val wildcard =
                 cache
@@ -153,6 +172,23 @@ class PersistentCookieJar(
         saveFromResponse(url, cookies)
     }
 
+    /** Read without selecting, loading or migrating the active cookie store. */
+    internal suspend fun snapshotForRequest(
+        serverId: String,
+        url: HttpUrl,
+    ): List<Cookie> {
+        val snapshot =
+            if (loadedScopes.contains(serverId)) {
+                cache[serverId]?.get(url.host)?.let { synchronized(it) { it.toList() } }.orEmpty()
+            } else {
+                store.loadPersisted(serverId)
+            }
+        val now = System.currentTimeMillis()
+        return snapshot.filter {
+            it.domain == url.host && (it.expiresAt > now || isSessionCookie(it)) && it.matches(url)
+        }
+    }
+
     override fun loadForRequest(url: HttpUrl): List<Cookie> {
         val serverId = currentServerId.get()
         if (!loadedScopes.contains(serverId)) {
@@ -178,7 +214,14 @@ class PersistentCookieJar(
                 synchronized(bucket) {
                     bucket.filter { cookie ->
                         val alive = cookie.expiresAt > now || isSessionCookie(cookie)
-                        val usable = (trusted && isSessionCookie(cookie)) || cookie.matches(url)
+                        val schemeOk = !cookie.secure || url.isHttps
+                        val pathOk =
+                            url.encodedPath == cookie.path ||
+                                (
+                                    url.encodedPath.startsWith(cookie.path) &&
+                                        (cookie.path.endsWith("/") || url.encodedPath[cookie.path.length] == '/')
+                                )
+                        val usable = (trusted && isSessionCookie(cookie) && schemeOk && pathOk) || cookie.matches(url)
                         val key = cookie.name to cookie.path
                         alive && usable && seen.add(key)
                     }

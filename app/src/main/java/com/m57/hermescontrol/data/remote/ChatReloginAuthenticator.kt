@@ -1,5 +1,6 @@
 package com.m57.hermescontrol.data.remote
 
+import android.content.Context
 import com.m57.hermescontrol.data.local.AuthManager
 import com.m57.hermescontrol.ui.authlogin.BrowserLoginResult
 import com.m57.hermescontrol.ui.authlogin.GatewayAuthInfo
@@ -25,6 +26,7 @@ import java.util.concurrent.TimeUnit
  * Extracted from [com.m57.hermescontrol.ui.chat.ChatViewModel] to isolate raw OkHttp network calls.
  */
 class ChatReloginAuthenticator(
+    private val context: Context,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ReloginBackend {
     /** The active gateway's sign-in options, or null when it is unreachable. */
@@ -40,7 +42,19 @@ class ChatReloginAuthenticator(
         }
 
     /** The provider the expired session used, when the gateway left its routing hint. */
-    override suspend fun lastProvider(): String? = withContext(ioDispatcher) { CookieManager.getSessionProvider() }
+    override suspend fun lastProvider(): String? =
+        withContext(ioDispatcher) {
+            val scope = AuthManager.currentDataScope()
+            val nativeProvider =
+                scope?.let {
+                    NativeSessionStore
+                        .get(
+                            it.connectionProfileId,
+                            AuthManager.endpointForBuild().baseUrl,
+                        )?.provider
+                }
+            nativeProvider?.takeIf { it.isNotBlank() } ?: CookieManager.getSessionProvider()
+        }
 
     /** Sign in through the system browser; on success the new WS ticket is installed. */
     override suspend fun browserLogin(
@@ -48,9 +62,19 @@ class ChatReloginAuthenticator(
         openBrowser: (String) -> Unit,
     ): BrowserLoginResult =
         withContext(ioDispatcher) {
+            val scope = AuthManager.currentDataScope() ?: return@withContext BrowserLoginResult.Cancelled
+            val endpoint = ServerEndpoint.parseForBuild(scope.baseUrl)
             val result =
-                runNativeBrowserLogin(OkHttpProvider.probe, AuthManager.endpointForBuild(), provider, openBrowser)
+                runNativeBrowserLogin(
+                    context,
+                    OkHttpProvider.probe,
+                    endpoint,
+                    provider,
+                    openBrowser,
+                )
+            if (AuthManager.currentDataScope() != scope) return@withContext BrowserLoginResult.Cancelled
             if (result is BrowserLoginResult.Success) {
+                NativeSessionStore.install(scope.connectionProfileId, endpoint.baseUrl, result.tokens)
                 AuthManager.setWsAuthParam("ticket")
                 AuthManager.setToken(result.wsTicket)
             }
@@ -108,6 +132,7 @@ class ChatReloginAuthenticator(
                     Request
                         .Builder()
                         .url(endpoint.resolve("api/auth/ws-ticket").toString())
+                        .tag(NativeRequestOwner::class.java, NativeRequestOwner(null))
                         .post("{}".toRequestBody(jsonMediaType))
                         .build()
 
@@ -120,6 +145,7 @@ class ChatReloginAuthenticator(
                     val ticket = JSONObject(body).optString("ticket").takeIf { it.isNotBlank() }
                     if (ticket.isNullOrBlank()) return@withContext "Invalid ticket returned from server"
 
+                    NativeSessionStore.clear(AuthManager.getSelectedProfileId() ?: AuthManager.DEFAULT_PROFILE_ID)
                     AuthManager.setWsAuthParam("ticket")
                     AuthManager.setToken(ticket)
                     null

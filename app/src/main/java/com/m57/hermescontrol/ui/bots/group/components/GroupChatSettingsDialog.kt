@@ -21,7 +21,6 @@ import androidx.compose.foundation.text.input.clearText
 import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -29,7 +28,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -50,7 +48,10 @@ import com.m57.hermescontrol.ui.bots.group.MAX_ALLOWED_BOT_MESSAGES
 import com.m57.hermescontrol.ui.bots.group.MAX_ALLOWED_CONTINUATION_PASSES
 import com.m57.hermescontrol.ui.bots.group.WARN_MAX_BOT_MESSAGES
 import com.m57.hermescontrol.ui.bots.group.WARN_MAX_CONTINUATION_PASSES
+import com.m57.hermescontrol.ui.common.rememberControlledSliderState
 import kotlin.math.roundToInt
+import com.m57.hermescontrol.ui.common.ExpressiveButton as Button
+import com.m57.hermescontrol.ui.common.ExpressiveTextButton as TextButton
 
 @Composable
 fun GroupChatSettingsDialog(
@@ -125,11 +126,15 @@ fun GroupChatSettingsDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    val maxMessagesSliderState =
+                        rememberControlledSliderState(
+                            value = maxMessages,
+                            valueRange = 1f..MAX_ALLOWED_BOT_MESSAGES.toFloat(),
+                            steps = MAX_ALLOWED_BOT_MESSAGES - 2,
+                        )
                     Slider(
-                        value = maxMessages,
+                        state = maxMessagesSliderState,
                         onValueChange = { maxMessages = it },
-                        valueRange = 1f..MAX_ALLOWED_BOT_MESSAGES.toFloat(),
-                        steps = MAX_ALLOWED_BOT_MESSAGES - 2,
                         modifier = Modifier.testTag("max_messages_slider"),
                     )
                 }
@@ -167,11 +172,15 @@ fun GroupChatSettingsDialog(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                    val maxPassesSliderState =
+                        rememberControlledSliderState(
+                            value = maxPasses,
+                            valueRange = 0f..MAX_ALLOWED_CONTINUATION_PASSES.toFloat(),
+                            steps = MAX_ALLOWED_CONTINUATION_PASSES - 1,
+                        )
                     Slider(
-                        value = maxPasses,
+                        state = maxPassesSliderState,
                         onValueChange = { maxPasses = it },
-                        valueRange = 0f..MAX_ALLOWED_CONTINUATION_PASSES.toFloat(),
-                        steps = MAX_ALLOWED_CONTINUATION_PASSES - 1,
                         modifier = Modifier.testTag("max_handoffs_slider"),
                     )
                 }

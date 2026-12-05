@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -38,6 +37,7 @@ import com.m57.hermescontrol.ui.chat.ChatMessage
 import com.m57.hermescontrol.ui.chat.ChatSearchState
 import com.m57.hermescontrol.ui.chat.ImageViewerModel
 import com.m57.hermescontrol.ui.chat.PendingSendState
+import com.m57.hermescontrol.ui.chat.PluginCardBubble
 import com.m57.hermescontrol.ui.chat.SearchTarget
 import com.m57.hermescontrol.ui.chat.ToolCallDivider
 import com.m57.hermescontrol.ui.chat.UserBubble
@@ -51,6 +51,7 @@ import com.m57.hermescontrol.ui.chat.components.VaultSaveLoginCard
 import com.m57.hermescontrol.ui.chat.components.VaultUnlockCard
 import com.m57.hermescontrol.ui.chat.toolCallMilestones
 import com.m57.hermescontrol.ui.common.EmptyState
+import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
 
 private object FullBleedContentType {
     const val USER: String = "user"
@@ -100,6 +101,8 @@ fun FullBleedChatList(
     listState: androidx.compose.foundation.lazy.LazyListState,
     scrollController: ChatScrollController,
     replyErrorContent: (@Composable () -> Unit)? = null,
+    /** Live chat text scale (pinch-to-zoom overrides the persisted value). */
+    chatFontScale: Float = LocalChatFontScale.current,
 ) {
     val messages = transcript.messages
     val streamingState = transcript.streamingState
@@ -325,7 +328,6 @@ fun FullBleedChatList(
         )
 
         val currentDensity = LocalDensity.current
-        val chatFontScale = LocalChatFontScale.current
         val chatDensity =
             remember(currentDensity, chatFontScale) {
                 Density(
@@ -391,14 +393,19 @@ fun FullBleedChatList(
                                         .firstOrNull { it.message.reasoningText.isNotBlank() }
                                 if (turnReasoning != null) {
                                     val reasoning = turnReasoning.message
+                                    val isReasoningLive =
+                                        reasoning.isStreaming &&
+                                            (streamingState.isReasoning || reasoning.content.isBlank())
                                     item(
                                         key = "reasoning-${reasoning.id}",
                                         contentType = FullBleedContentType.REASONING,
                                     ) {
-                                        Column(modifier = Modifier.padding(bottom = 6.dp)) {
+                                        // 16dp list margin: ReasoningCard adds the same 8dp
+                                        // inset as ToolBubble, so both start at 24dp.
+                                        Column(modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 6.dp)) {
                                             ReasoningCard(
                                                 reasoningText = reasoning.reasoningText,
-                                                isStreaming = reasoning.isStreaming,
+                                                isStreaming = isReasoningLive,
                                                 searchQuery =
                                                     if (reasoning.id in
                                                         searchState.matchedIds
@@ -426,6 +433,9 @@ fun FullBleedChatList(
                                             val hoistedReasoning =
                                                 turnReasoning != null &&
                                                     proseMessage.id == turnReasoning.message.id
+                                            val isProseReasoningLive =
+                                                proseMessage.isStreaming &&
+                                                    (streamingState.isReasoning || proseMessage.content.isBlank())
                                             if (!proseMessage.hasVisibleAgentContent() && !hoistedReasoning &&
                                                 proseMessage.reasoningText.isNotBlank()
                                             ) {
@@ -433,26 +443,35 @@ fun FullBleedChatList(
                                                     key = "reasoning-${proseMessage.id}",
                                                     contentType = FullBleedContentType.REASONING,
                                                 ) {
-                                                    ReasoningCard(
-                                                        reasoningText = proseMessage.reasoningText,
-                                                        isStreaming = proseMessage.isStreaming,
-                                                        searchQuery =
-                                                            if (proseMessage.id in searchState.matchedIds) {
-                                                                searchState.query
-                                                            } else {
-                                                                ""
-                                                            },
-                                                        isCurrentMatch =
-                                                            searchState.currentMatchId == proseMessage.id &&
-                                                                searchState.matchTargets.getOrNull(
+                                                    Column(
+                                                        modifier =
+                                                            Modifier.padding(
+                                                                start = 16.dp,
+                                                                end = 16.dp,
+                                                                bottom = 6.dp,
+                                                            ),
+                                                    ) {
+                                                        ReasoningCard(
+                                                            reasoningText = proseMessage.reasoningText,
+                                                            isStreaming = isProseReasoningLive,
+                                                            searchQuery =
+                                                                if (proseMessage.id in searchState.matchedIds) {
+                                                                    searchState.query
+                                                                } else {
+                                                                    ""
+                                                                },
+                                                            isCurrentMatch =
+                                                                searchState.currentMatchId == proseMessage.id &&
+                                                                    searchState.matchTargets.getOrNull(
+                                                                        searchState.currentIndex,
+                                                                    ) ==
+                                                                    SearchTarget.REASONING,
+                                                            searchOffset =
+                                                                searchState.matchOffsets.getOrElse(
                                                                     searchState.currentIndex,
-                                                                ) ==
-                                                                SearchTarget.REASONING,
-                                                        searchOffset =
-                                                            searchState.matchOffsets.getOrElse(
-                                                                searchState.currentIndex,
-                                                            ) { 0 },
-                                                    )
+                                                                ) { 0 },
+                                                        )
+                                                    }
                                                 }
                                             }
                                             if (proseMessage.hasVisibleAgentContent()) {
@@ -516,7 +535,10 @@ fun FullBleedChatList(
                                                                 openingAttachmentPath = openingAttachmentPath,
                                                                 canSaveAttachment = savingAttachmentPath == null,
                                                                 onImageClick = actions.onImageClick,
+                                                                onArtifactClick = actions.onArtifactClick,
                                                                 isSpeaking = isSpeakingThis,
+                                                                isPreparingSpeech =
+                                                                    transcript.preparingSpeechId == proseMessage.id,
                                                                 onToggleSpeak = toggleSpeakAction,
                                                                 messageStatsEnabled = messageStatsEnabled,
                                                                 showAssistantMessageTokens = showAssistantMessageTokens,
@@ -586,7 +608,10 @@ fun FullBleedChatList(
                                                 contentType = FullBleedContentType.SYSTEM_EVENT,
                                             ) {
                                                 Column(modifier = Modifier.padding(bottom = 6.dp)) {
-                                                    if (sysMessage.displayKind != null) {
+                                                    if (sysMessage.pluginCard != null) {
+                                                        // Not a timeline marker: unknown kinds render nothing.
+                                                        PluginCardBubble(message = sysMessage)
+                                                    } else if (sysMessage.displayKind != null) {
                                                         // Timeline marker (issue #904):
                                                         // model/personality switches and
                                                         // auto-continues render as a chip.

@@ -32,6 +32,50 @@ internal fun buildLegacyClarifyBatchResponses(
         .map { it.qid to answers[it.qid]?.trim().orEmpty() }
         .toList()
 
+/**
+ * Bounded, thread-safe record of clarify request ids that are answered or closed
+ * (#1779). Oldest ids drop first; ids are unique per request, so a small window
+ * covers every replay a live session can still deliver.
+ */
+internal class SettledClarifyIds(
+    private val capacity: Int = 256,
+) {
+    private val ids = LinkedHashSet<String>()
+
+    @Synchronized
+    fun add(id: String) {
+        ids.remove(id)
+        ids.add(id)
+        while (ids.size > capacity) ids.remove(ids.first())
+    }
+
+    @Synchronized
+    fun addAll(values: Collection<String>) = values.forEach(::add)
+
+    @Synchronized
+    operator fun contains(id: String): Boolean = id in ids
+}
+
+/**
+ * Canonical owner prompts (`clarify.request` with `prompt_id` + `execution_generation`)
+ * accept exactly `{session_id, execution_generation, prompt_id, answer}`; any other key
+ * is refused as `invalid_params`. Returns null for legacy gateways (#1779).
+ */
+internal fun canonicalClarifyRespondParams(
+    fallbackSessionId: String,
+    clarify: ClarifyUi?,
+    answer: String,
+): Map<String, Any>? {
+    val generation = clarify?.executionGeneration ?: return null
+    val promptId = clarify.clarifyId ?: return null
+    return mapOf(
+        "session_id" to (clarify.sessionId ?: fallbackSessionId),
+        "execution_generation" to generation,
+        "prompt_id" to promptId,
+        "answer" to answer,
+    )
+}
+
 class ChatClarifyDelegate(
     private val uiState: MutableStateFlow<ChatUiState>,
     private val scope: CoroutineScope,
@@ -41,6 +85,10 @@ class ChatClarifyDelegate(
     private val trackRequest: (String, String) -> Unit = { _, _ -> },
     private val respondToServerRequest: ((String, JsonElement) -> Unit)? = null,
     private val currentDataScope: () -> DataScope? = { runCatching { AuthManager.currentDataScope() }.getOrNull() },
+    /** Records request ids that are answered or closed, so replays never re-show them (#1779). */
+    private val markClarifySettled: (Collection<String>) -> Unit = {},
+    /** True when a request id is already answered or closed (#1815). */
+    private val isClarifySettled: (String) -> Boolean = { false },
 ) {
     /**
      * Single-flight tracking for canonical clarify batch submissions keyed by
@@ -53,6 +101,12 @@ class ChatClarifyDelegate(
     )
 
     private val inFlightCanonicalBatch = ConcurrentHashMap.newKeySet<InFlightKey>()
+
+    /** Ids of canonical batch requests whose answers are being locked right now (#1815). */
+    private val submittingIds = ConcurrentHashMap.newKeySet<String>()
+
+    /** True while this request's answers are in flight: a replay of it must not show the card again. */
+    fun isSubmitting(id: String): Boolean = id in submittingIds
 
     fun respondToClarify(option: String) {
         val clarify = uiState.value.clarifyRequest
@@ -85,7 +139,7 @@ class ChatClarifyDelegate(
         val questions = clarify?.resolvedQuestions.orEmpty()
         val initialScope = currentDataScope()
 
-        if (serverRequestId != null && wsClient.canonicalClarifyBatch && isBatch) {
+        if (clarify != null && serverRequestId != null && wsClient.canonicalClarifyBatch && isBatch) {
             val inFlightKey = InFlightKey(initialScope, sessionId, serverRequestId)
             if (!inFlightCanonicalBatch.add(inFlightKey)) {
                 // Single-flight guard: a submission for this exact request in this scope is already in flight.
@@ -119,25 +173,90 @@ class ChatClarifyDelegate(
                     displayKind = DisplayKind.CLARIFY_RESPONSE,
                 )
 
+            // Clear the card and show the answer on submit, as Desktop does (#1815, #1824). The
+            // echo goes in with the same update: an append after the lock round-trip races the
+            // resumed turn's stream and can be lost. While the locks are in flight, replays of
+            // this request stay hidden ([isSubmitting]). A failure restores the card and drops
+            // the echo.
+            val requestIds = clarify.requestIds
+            submittingIds.addAll(requestIds)
+            var card: ClarifyUi = clarify
+            uiState.update { current ->
+                if (current.currentSessionId == sessionId && current.clarifyRequest?.requestIds == requestIds) {
+                    current.copy(
+                        messages = current.messages + userMessage,
+                        clarifyRequest = null,
+                        isAgentTyping = true,
+                        errorMessage = null,
+                    )
+                } else {
+                    current
+                }
+            }
+            // Set once the server confirms every answer; until then the echo is provisional.
+            var accepted = false
+
+            // Remove the provisional echo: the server did not take this answer.
+            fun dropEcho() {
+                uiState.update { current ->
+                    if (current.messages.any { it.id == userMessage.id }) {
+                        current.copy(messages = current.messages.filterNot { it.id == userMessage.id })
+                    } else {
+                        current
+                    }
+                }
+            }
+
+            // True while this session and scope are active and no other request is on screen.
+            fun stillCurrent(): Boolean {
+                val current = uiState.value
+                if (current.currentSessionId != sessionId || currentDataScope() != initialScope) return false
+                val onScreen = current.clarifyRequest ?: return true
+                return onScreen.requestIds.any { it in requestIds }
+            }
+
+            // Put the card back after a failure, unless the request closed meanwhile or another
+            // card took its place.
+            fun restoreCard(errorMessage: String?) {
+                if (requestIds.any(isClarifySettled)) return
+                uiState.update { current ->
+                    if (current.currentSessionId == sessionId &&
+                        currentDataScope() == initialScope &&
+                        (current.clarifyRequest == null || current.clarifyRequest.requestIds.any { it in requestIds })
+                    ) {
+                        current.copy(
+                            clarifyRequest = card,
+                            isAgentTyping = false,
+                            errorMessage = errorMessage ?: current.errorMessage,
+                        )
+                    } else {
+                        current
+                    }
+                }
+            }
+
+            // The request has ended on the server: no replay may show it again (#1779).
+            fun settle() {
+                markClarifySettled(requestIds)
+                uiState.update { current ->
+                    if (current.clarifyRequest?.requestIds?.any { it in requestIds } == true) {
+                        current.copy(clarifyRequest = null)
+                    } else {
+                        current
+                    }
+                }
+            }
+
             val job =
                 scope.launch(ioDispatcher) {
                     var lastRemaining: List<String>? = null
                     var callsMade = 0
                     try {
                         for (q in questions) {
-                            // Scope/session/request identity guard BEFORE each call:
-                            val currentSessionBefore = uiState.value.currentSessionId
-                            val activeScopeBefore = currentDataScope()
-                            val currentRequestIdBefore = uiState.value.clarifyRequest?.serverRequestId
-                            if (currentSessionBefore != sessionId ||
-                                activeScopeBefore != initialScope ||
-                                currentRequestIdBefore != serverRequestId
-                            ) {
-                                return@launch
-                            }
+                            if (!stillCurrent()) return@launch
 
                             // Skip already-locked rows unless a truly changed nonblank answer is provided
-                            val existingLocked = lockedAnswers[q.qid]
+                            val existingLocked = card.lockedAnswers[q.qid]
                             val rawAnswer = finalAnswers[q.qid]
                             val hasNewNonBlank = answers[q.qid]?.trim()?.isNotEmpty() == true
                             if (existingLocked != null && (!hasNewNonBlank || rawAnswer == existingLocked)) {
@@ -155,50 +274,23 @@ class ChatClarifyDelegate(
                                     ),
                                 )
 
-                            // Scope/session/request identity guard AFTER suspension before state updates:
-                            val currentSessionAfter = uiState.value.currentSessionId
-                            val activeScopeAfter = currentDataScope()
-                            val currentRequestIdAfter = uiState.value.clarifyRequest?.serverRequestId
-                            if (currentSessionAfter != sessionId ||
-                                activeScopeAfter != initialScope ||
-                                currentRequestIdAfter != serverRequestId
-                            ) {
+                            // Session/scope guard AFTER suspension. The card is already gone, and the
+                            // lock that settles the batch races `request.cancel {resolved}` (#1779).
+                            if (uiState.value.currentSessionId != sessionId || currentDataScope() != initialScope) {
                                 return@launch
                             }
 
                             when (lockResult.status) {
                                 "ok" -> {
-                                    val acceptedAnswer = rawAnswer.orEmpty()
                                     lastRemaining = lockResult.remaining
-                                    // Update accepted locks immediately after each successful response under identity guard:
-                                    uiState.update { current ->
-                                        if (current.currentSessionId == sessionId &&
-                                            currentDataScope() == initialScope &&
-                                            current.clarifyRequest?.serverRequestId == serverRequestId
-                                        ) {
-                                            val req = current.clarifyRequest
-                                            val updatedLocked = req.lockedAnswers + (q.qid to acceptedAnswer)
-                                            current.copy(clarifyRequest = req.copy(lockedAnswers = updatedLocked))
-                                        } else {
-                                            current
-                                        }
-                                    }
+                                    card =
+                                        card.copy(lockedAnswers = card.lockedAnswers + (q.qid to rawAnswer.orEmpty()))
                                 }
 
                                 "expired" -> {
+                                    settle()
                                     uiState.update { current ->
-                                        if (current.currentSessionId == sessionId &&
-                                            currentDataScope() == initialScope &&
-                                            current.clarifyRequest?.serverRequestId == serverRequestId
-                                        ) {
-                                            current.copy(
-                                                clarifyRequest = null,
-                                                isAgentTyping = false,
-                                                errorMessage = "Clarify request expired",
-                                            )
-                                        } else {
-                                            current
-                                        }
+                                        current.copy(isAgentTyping = false, errorMessage = "Clarify request expired")
                                     }
                                     return@launch
                                 }
@@ -212,19 +304,7 @@ class ChatClarifyDelegate(
                         // Settlement verification:
                         // 1. If backend reported remaining questions, request is not settled yet.
                         if (lastRemaining != null && lastRemaining.isNotEmpty()) {
-                            uiState.update { current ->
-                                if (current.currentSessionId == sessionId &&
-                                    currentDataScope() == initialScope &&
-                                    current.clarifyRequest?.serverRequestId == serverRequestId
-                                ) {
-                                    current.copy(
-                                        isAgentTyping = false,
-                                        errorMessage = "Questions still remaining: ${lastRemaining.joinToString(", ")}",
-                                    )
-                                } else {
-                                    current
-                                }
-                            }
+                            restoreCard("Questions still remaining: ${lastRemaining.joinToString(", ")}")
                             return@launch
                         }
 
@@ -233,60 +313,40 @@ class ChatClarifyDelegate(
                         if (callsMade == 0) {
                             val probeQ = questions.firstOrNull()
                             if (probeQ != null) {
-                                val probeAns = finalAnswers[probeQ.qid]
                                 val probeResult =
                                     wsClient.call(
                                         RpcMethods.CLARIFY_LOCK,
                                         ClarifyLockParams(
                                             requestId = serverRequestId,
                                             questionId = probeQ.qid,
-                                            answer = probeAns,
+                                            answer = finalAnswers[probeQ.qid],
                                         ),
                                     )
 
-                                if (currentDataScope() != initialScope ||
-                                    uiState.value.currentSessionId != sessionId ||
-                                    uiState.value.clarifyRequest?.serverRequestId != serverRequestId
-                                ) {
+                                if (currentDataScope() != initialScope || uiState.value.currentSessionId != sessionId) {
                                     return@launch
                                 }
 
                                 when (probeResult.status) {
                                     "expired" -> {
                                         // The batch already ended on backend
+                                        settle()
                                         uiState.update { current ->
-                                            if (current.currentSessionId == sessionId &&
-                                                currentDataScope() == initialScope &&
-                                                current.clarifyRequest?.serverRequestId == serverRequestId
-                                            ) {
-                                                current.copy(
-                                                    clarifyRequest = null,
-                                                    isAgentTyping = false,
-                                                    errorMessage = "Clarify request expired",
-                                                )
-                                            } else {
-                                                current
-                                            }
+                                            current.copy(
+                                                isAgentTyping = false,
+                                                errorMessage = "Clarify request expired",
+                                            )
                                         }
                                         return@launch
                                     }
 
                                     "ok" -> {
                                         if (probeResult.remaining?.isNotEmpty() == true) {
-                                            uiState.update { current ->
-                                                if (current.currentSessionId == sessionId &&
-                                                    currentDataScope() == initialScope &&
-                                                    current.clarifyRequest?.serverRequestId == serverRequestId
-                                                ) {
-                                                    val rem = probeResult.remaining.joinToString(", ")
-                                                    current.copy(
-                                                        isAgentTyping = false,
-                                                        errorMessage = "Questions still remaining: $rem",
-                                                    )
-                                                } else {
-                                                    current
-                                                }
-                                            }
+                                            restoreCard(
+                                                "Questions still remaining: ${probeResult.remaining.joinToString(
+                                                    ", ",
+                                                )}",
+                                            )
                                             return@launch
                                         }
                                         // Empty remaining confirmed by server!
@@ -301,59 +361,33 @@ class ChatClarifyDelegate(
                             }
                         }
 
-                        // All locks settled and confirmed by server!
-                        // Atomic compare-and-set loop without side-effects inside lambda:
-                        var committed = false
-                        while (true) {
-                            val current = uiState.value
-                            if (current.currentSessionId != sessionId ||
-                                currentDataScope() != initialScope ||
-                                current.clarifyRequest?.serverRequestId != serverRequestId
-                            ) {
-                                break
-                            }
-                            val next =
-                                current.copy(
-                                    clarifyRequest = null,
-                                    messages = current.messages + userMessage,
-                                    isAgentTyping = true,
-                                )
-                            if (uiState.compareAndSet(current, next)) {
-                                committed = true
-                                break
-                            }
-                        }
-
-                        if (committed) {
+                        // All locks settled and confirmed by server: the request is closed even
+                        // when a racing `request.cancel` already removed the card (#1779).
+                        settle()
+                        accepted = true
+                        // The echo is already on screen since submit; store it now that it is final.
+                        if (uiState.value.currentSessionId == sessionId && currentDataScope() == initialScope) {
                             persistMessage(userMessage, sessionId)
                         }
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        uiState.update { current ->
-                            if (current.currentSessionId == sessionId &&
-                                currentDataScope() == initialScope &&
-                                current.clarifyRequest?.serverRequestId == serverRequestId
-                            ) {
-                                current.copy(
-                                    isAgentTyping = false,
-                                    errorMessage = e.message ?: "Failed to lock clarify answer",
-                                )
-                            } else {
-                                current
-                            }
-                        }
+                        restoreCard(e.message ?: "Failed to lock clarify answer")
                     }
                 }
-
             // Guaranteed single-flight cleanup even if scope is canceled before body begins:
-            job.invokeOnCompletion {
+            job.invokeOnCompletion { cause ->
                 inFlightCanonicalBatch.remove(inFlightKey)
+                submittingIds.removeAll(requestIds)
+                if (!accepted) dropEcho()
+                // Cancelled (also before it started): give the card back so it can be answered.
+                if (cause is CancellationException) restoreCard(errorMessage = null)
             }
             return
         }
 
         // ── Fallback for non-canonical / older gateways ──────────────────────────
+        clarify?.let { markClarifySettled(it.requestIds) }
         uiState.update { it.copy(clarifyRequest = null) }
 
         val displayContent =
@@ -445,19 +479,19 @@ class ChatClarifyDelegate(
                 // Legacy single: only include question_id when explicitly present.
                 val qid = clarify?.questionId
                 val ans = answers.values.firstOrNull() ?: singleFallbackAnswer.orEmpty()
+                // Canonical owner prompts take exactly their own params (#1779).
                 val params =
-                    mutableMapOf<String, Any>(
-                        "session_id" to sessionId,
-                        "response" to ans,
-                        "answer" to ans,
-                    )
-                if (clarifyId != null) {
-                    params["clarify_id"] = clarifyId
-                    params["request_id"] = clarifyId
-                }
-                if (qid != null) {
-                    params["question_id"] = qid
-                }
+                    canonicalClarifyRespondParams(sessionId, clarify, ans.trim())
+                        ?: buildMap {
+                            put("session_id", sessionId)
+                            put("response", ans)
+                            put("answer", ans)
+                            if (clarifyId != null) {
+                                put("clarify_id", clarifyId)
+                                put("request_id", clarifyId)
+                            }
+                            if (qid != null) put("question_id", qid)
+                        }
                 wsClient.send(
                     method = WsMethods.CLARIFY_RESPOND,
                     params = params,

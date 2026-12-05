@@ -1,32 +1,43 @@
 package com.m57.hermescontrol.ui.settings.components
 
 import android.Manifest
+import android.app.NotificationManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.ExperimentalMaterial3ExpressiveApi
+import androidx.compose.material3.ListItemDefaults
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.ui.Alignment
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalInspectionMode
 import androidx.compose.ui.res.stringResource
-import androidx.compose.ui.semantics.contentDescription
-import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.unit.dp
+import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LifecycleEventEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.m57.hermescontrol.R
-import com.m57.hermescontrol.ui.settings.SectionCard
+import com.m57.hermescontrol.data.ws.ConnectionStatus
+import com.m57.hermescontrol.data.ws.HermesWsClient
+import com.m57.hermescontrol.notification.ChatNotificationService
+import com.m57.hermescontrol.notification.MAX_MONITORED_BOARDS
+import com.m57.hermescontrol.ui.common.ExpressiveTextButton as TextButton
 
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
 @Composable
 internal fun BehaviorSection(
     keepScreenAwake: Boolean,
@@ -35,202 +46,203 @@ internal fun BehaviorSection(
     onAutoReconnectChange: (Boolean) -> Unit,
     keepConnectedInBackground: Boolean,
     onKeepConnectedInBackgroundChange: (Boolean) -> Unit,
-    notifySessionCompletions: Boolean,
-    onNotifySessionCompletionsChange: (Boolean) -> Unit,
-    notifyKanbanAlerts: Boolean,
-    onNotifyKanbanAlertsChange: (Boolean) -> Unit,
     restoreLastSession: Boolean,
     onRestoreLastSessionChange: (Boolean) -> Unit,
 ) {
-    val context = LocalContext.current
     val keepAwakeLabel = stringResource(R.string.settings_keep_screen_awake_title)
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+    ) {
+        SettingsSegmentedSwitchItem(
+            title = keepAwakeLabel,
+            subtitle = stringResource(R.string.settings_keep_screen_awake_desc),
+            checked = keepScreenAwake,
+            onCheckedChange = onKeepScreenAwakeChange,
+            index = 0,
+            count = 4,
+            switchContentDescription = keepAwakeLabel,
+        )
+        SettingsSegmentedSwitchItem(
+            title = stringResource(R.string.settings_item_auto_reconnect),
+            subtitle = stringResource(R.string.settings_desc_auto_reconnect),
+            checked = autoReconnect,
+            onCheckedChange = onAutoReconnectChange,
+            index = 1,
+            count = 4,
+        )
+        SettingsSegmentedSwitchItem(
+            title = stringResource(R.string.settings_keep_connected_in_background_title),
+            subtitle = stringResource(R.string.settings_keep_connected_in_background_desc),
+            checked = keepConnectedInBackground,
+            onCheckedChange = onKeepConnectedInBackgroundChange,
+            index = 2,
+            count = 4,
+        )
+        SettingsSegmentedSwitchItem(
+            title = stringResource(R.string.settings_item_restore_session),
+            subtitle = stringResource(R.string.settings_desc_restore_session),
+            checked = restoreLastSession,
+            onCheckedChange = onRestoreLastSessionChange,
+            index = 3,
+            count = 4,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3ExpressiveApi::class)
+@Composable
+internal fun NotificationsSection(
+    notifySessionCompletions: Boolean,
+    onNotifySessionCompletionsChange: (Boolean) -> Unit,
+    notifyCronCompletions: Boolean,
+    onNotifyCronCompletionsChange: (Boolean) -> Unit,
+    notifyCronAcrossConnections: Boolean,
+    onNotifyCronAcrossConnectionsChange: (Boolean) -> Unit,
+    notifyKanbanAlerts: Boolean,
+    onNotifyKanbanAlertsChange: (Boolean) -> Unit,
+    keepConnectedInBackground: Boolean = false,
+) {
+    val context = LocalContext.current
+    val sessionCompletionsLabel = stringResource(R.string.settings_notify_session_completions_title)
+    val cronCompletionsLabel = stringResource(R.string.settings_notify_cron_completions_title)
+    val acrossConnectionsLabel = stringResource(R.string.settings_notify_cron_across_connections_title)
     val kanbanAlertsLabel = stringResource(R.string.settings_notify_kanban_alerts_title)
-    // Turning session-complete alerts on needs POST_NOTIFICATIONS (Android
-    // 13+). The chat screen requests it on open, but the toggle lives in
-    // Settings — gate here so enabling never lands in a state where the OS
-    // silently blocks what the user just asked for. Denial reverts the toggle.
+    var pendingNotificationEnable by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val preview = LocalInspectionMode.current
+    var androidState by remember(context, preview) { mutableStateOf(if (preview) null else androidAlertState(context)) }
+    LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
+        if (!preview) androidState = androidAlertState(context)
+    }
+    val connected =
+        if (preview) {
+            true
+        } else {
+            val connection by HermesWsClient.connectionStatus.collectAsStateWithLifecycle()
+            connection == ConnectionStatus.CONNECTED
+        }
+    val statusText =
+        androidState ?: when {
+            notifyKanbanAlerts && !keepConnectedInBackground && !notifySessionCompletions && !notifyCronCompletions -> {
+                R.string.settings_notification_kanban_needs_connection
+            }
+
+            (notifySessionCompletions || notifyCronCompletions || notifyKanbanAlerts) && !connected -> {
+                R.string.settings_notification_gateway_disconnected
+            }
+
+            else -> {
+                null
+            }
+        }
+
+    // Turning background completion alerts on needs POST_NOTIFICATIONS (Android
+    // 13+). Gate here so enabling never lands in a state where the OS silently
+    // blocks what the user just asked for. Denial reverts the toggle.
     val permissionLauncher =
         rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-            if (granted) onNotifySessionCompletionsChange(true)
+            val onGranted = pendingNotificationEnable
+            pendingNotificationEnable = null
+            if (granted) onGranted?.invoke()
+            if (!preview) androidState = androidAlertState(context)
         }
-    SectionCard {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_keep_screen_awake_title),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    text = stringResource(R.string.settings_keep_screen_awake_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+    val toggleWithNotificationPermission: (Boolean, (Boolean) -> Unit) -> Unit = { enabled, onChange ->
+        if (!enabled) {
+            onChange(false)
+        } else {
+            val permission = Manifest.permission.POST_NOTIFICATIONS
+            val granted =
+                Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    ContextCompat.checkSelfPermission(context, permission) ==
+                    PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                onChange(true)
+            } else {
+                pendingNotificationEnable = { onChange(true) }
+                permissionLauncher.launch(permission)
             }
-            Switch(
-                checked = keepScreenAwake,
-                onCheckedChange = onKeepScreenAwakeChange,
-                modifier =
-                    Modifier.semantics {
-                        contentDescription = keepAwakeLabel
-                    },
+        }
+    }
+
+    val totalItems = if (notifyCronCompletions) 4 else 3
+    var nextIndex = 0
+
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(ListItemDefaults.SegmentedGap),
+    ) {
+        statusText?.let {
+            Text(
+                text = stringResource(it),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-        Spacer(modifier = Modifier.height(12.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_item_auto_reconnect),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    text = stringResource(R.string.settings_desc_auto_reconnect),
-                    style =
-                        MaterialTheme.typography.bodySmall.copy(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        ),
-                )
+        if (androidState != null) {
+            TextButton(onClick = {
+                val intent =
+                    Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                        .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                context.startActivity(intent)
+            }) {
+                Text(stringResource(R.string.settings_notification_open_android))
             }
-            Switch(
-                checked = autoReconnect,
-                onCheckedChange = onAutoReconnectChange,
-            )
         }
-
-        Spacer(modifier = Modifier.height(12.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_keep_connected_in_background_title),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    text = stringResource(R.string.settings_keep_connected_in_background_desc),
-                    style =
-                        MaterialTheme.typography.bodySmall.copy(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        ),
-                )
-            }
-            Switch(
-                checked = keepConnectedInBackground,
-                onCheckedChange = onKeepConnectedInBackgroundChange,
-            )
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_notify_session_completions_title),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    text = stringResource(R.string.settings_notify_session_completions_desc),
-                    style =
-                        MaterialTheme.typography.bodySmall.copy(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        ),
-                )
-            }
-            Switch(
-                checked = notifySessionCompletions,
+        SettingsSegmentedSwitchItem(
+            title = sessionCompletionsLabel,
+            subtitle = stringResource(R.string.settings_notify_session_completions_desc),
+            checked = notifySessionCompletions,
+            onCheckedChange = { enabled ->
+                toggleWithNotificationPermission(enabled, onNotifySessionCompletionsChange)
+            },
+            index = nextIndex++,
+            count = totalItems,
+            switchContentDescription = sessionCompletionsLabel,
+        )
+        SettingsSegmentedSwitchItem(
+            title = cronCompletionsLabel,
+            subtitle = stringResource(R.string.settings_notify_cron_completions_desc),
+            checked = notifyCronCompletions,
+            onCheckedChange = { enabled ->
+                toggleWithNotificationPermission(enabled, onNotifyCronCompletionsChange)
+            },
+            index = nextIndex++,
+            count = totalItems,
+            switchContentDescription = cronCompletionsLabel,
+        )
+        if (notifyCronCompletions) {
+            SettingsSegmentedSwitchItem(
+                title = acrossConnectionsLabel,
+                subtitle = stringResource(R.string.settings_notify_cron_across_connections_desc),
+                checked = notifyCronAcrossConnections,
                 onCheckedChange = { enabled ->
-                    if (!enabled) {
-                        onNotifySessionCompletionsChange(false)
-                    } else {
-                        val permission = Manifest.permission.POST_NOTIFICATIONS
-                        val granted =
-                            Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                                ContextCompat.checkSelfPermission(context, permission) ==
-                                PackageManager.PERMISSION_GRANTED
-                        if (granted) {
-                            onNotifySessionCompletionsChange(true)
-                        } else {
-                            permissionLauncher.launch(permission)
-                        }
-                    }
+                    toggleWithNotificationPermission(enabled, onNotifyCronAcrossConnectionsChange)
                 },
+                index = nextIndex++,
+                count = totalItems,
+                switchContentDescription = acrossConnectionsLabel,
             )
         }
+        SettingsSegmentedSwitchItem(
+            title = kanbanAlertsLabel,
+            subtitle = stringResource(R.string.settings_notify_kanban_alerts_desc, MAX_MONITORED_BOARDS),
+            checked = notifyKanbanAlerts,
+            onCheckedChange = onNotifyKanbanAlertsChange,
+            index = nextIndex,
+            count = totalItems,
+            switchContentDescription = kanbanAlertsLabel,
+        )
+    }
+}
 
-        Spacer(modifier = Modifier.height(12.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_notify_kanban_alerts_title),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    text = stringResource(R.string.settings_notify_kanban_alerts_desc),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-            Switch(
-                checked = notifyKanbanAlerts,
-                onCheckedChange = onNotifyKanbanAlertsChange,
-                modifier = Modifier.semantics { contentDescription = kanbanAlertsLabel },
-            )
-        }
-
-        Spacer(modifier = Modifier.height(12.dp))
-        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-        Spacer(modifier = Modifier.height(12.dp))
-
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = stringResource(R.string.settings_item_restore_session),
-                    style = MaterialTheme.typography.bodyLarge,
-                )
-                Text(
-                    text = stringResource(R.string.settings_desc_restore_session),
-                    style =
-                        MaterialTheme.typography.bodySmall.copy(
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        ),
-                )
-            }
-            Switch(
-                checked = restoreLastSession,
-                onCheckedChange = onRestoreLastSessionChange,
-            )
-        }
+private fun androidAlertState(context: Context): Int? {
+    if (!NotificationManagerCompat.from(context).areNotificationsEnabled()) {
+        return R.string.settings_notification_android_blocked
+    }
+    val manager = context.getSystemService(NotificationManager::class.java) ?: return null
+    val alerts = manager.getNotificationChannel(ChatNotificationService.CHAT_CHANNEL_ID)
+    return R.string.settings_notification_channel_blocked.takeIf {
+        alerts?.importance ==
+            NotificationManager.IMPORTANCE_NONE
     }
 }

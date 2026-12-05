@@ -11,6 +11,7 @@ import kotlinx.serialization.json.longOrNull
 /** Complete cumulative `session.usage` snapshot returned by Hermes Agent. */
 data class UsageSnapshotResponse(
     val model: String? = null,
+    val provider: String? = null,
     val inputTokens: Long? = null,
     val outputTokens: Long? = null,
     val reasoningTokens: Long? = null,
@@ -33,6 +34,7 @@ data class UsageSnapshotResponse(
     val devCreditsSpentMicros: Long? = null,
     val costUsd: Double? = null,
     val costStatus: String? = null,
+    val costSource: String? = null,
     val creditsLines: List<String>? = null,
 )
 
@@ -43,6 +45,7 @@ fun UsageSnapshotResponse.mergeWith(previous: UsageSnapshotResponse?): UsageSnap
     } else {
         copy(
             model = model ?: previous.model,
+            provider = provider ?: previous.provider,
             inputTokens = inputTokens ?: previous.inputTokens,
             outputTokens = outputTokens ?: previous.outputTokens,
             reasoningTokens = reasoningTokens ?: previous.reasoningTokens,
@@ -65,6 +68,7 @@ fun UsageSnapshotResponse.mergeWith(previous: UsageSnapshotResponse?): UsageSnap
             devCreditsSpentMicros = devCreditsSpentMicros ?: previous.devCreditsSpentMicros,
             costUsd = costUsd ?: previous.costUsd,
             costStatus = costStatus ?: previous.costStatus,
+            costSource = costSource ?: previous.costSource,
             creditsLines = creditsLines ?: previous.creditsLines,
         )
     }
@@ -141,8 +145,11 @@ fun parseUsageSnapshot(result: Any?): UsageSnapshotResponse? {
     val rawMap = asMap(result) ?: return null
     val usageMap = asMap(rawMap["usage"]) ?: rawMap
 
+    // `session.usage` and the authority's `session.stats` name the same counters differently.
+    fun usageValue(key: String): Any? = usageMap[key] ?: STATS_ALIASES[key]?.let { usageMap[it] }
+
     fun num(key: String): Long? =
-        when (val value = usageMap[key]) {
+        when (val value = usageValue(key)) {
             is Byte, is Short, is Int, is Long -> {
                 (value as Number).toLong()
             }
@@ -184,7 +191,7 @@ fun parseUsageSnapshot(result: Any?): UsageSnapshotResponse? {
     fun intNum(key: String): Int? = num(key)?.takeIf { it in Int.MIN_VALUE..Int.MAX_VALUE }?.toInt()
 
     fun doubleNum(key: String): Double? =
-        when (val value = usageMap[key]) {
+        when (val value = usageValue(key)) {
             is Number -> value.toDouble()
             is JsonPrimitive -> value.doubleOrNull ?: value.longOrNull?.toDouble()
             is String -> value.toDoubleOrNull()
@@ -192,14 +199,14 @@ fun parseUsageSnapshot(result: Any?): UsageSnapshotResponse? {
         }?.takeIf { it.isFinite() }
 
     fun string(key: String): String? =
-        when (val value = usageMap[key]) {
+        when (val value = usageValue(key)) {
             is String -> value
             is JsonPrimitive -> value.content
             else -> null
         }
 
     fun bool(key: String): Boolean? =
-        when (val value = usageMap[key]) {
+        when (val value = usageValue(key)) {
             is Boolean -> value
             is JsonPrimitive -> value.booleanOrNull
             is String -> value.toBooleanStrictOrNull()
@@ -207,7 +214,7 @@ fun parseUsageSnapshot(result: Any?): UsageSnapshotResponse? {
         }
 
     fun strings(key: String): List<String>? =
-        when (val value = usageMap[key]) {
+        when (val value = usageValue(key)) {
             is JsonArray -> value.mapNotNull { (it as? JsonPrimitive)?.content }
             is List<*> -> value.filterIsInstance<String>()
             is JsonElement -> (value.toAny() as? List<*>)?.filterIsInstance<String>()
@@ -216,6 +223,7 @@ fun parseUsageSnapshot(result: Any?): UsageSnapshotResponse? {
 
     return UsageSnapshotResponse(
         model = string("model"),
+        provider = string("provider") ?: string("billing_provider"),
         inputTokens = num("input"),
         outputTokens = num("output"),
         reasoningTokens = num("reasoning"),
@@ -238,6 +246,26 @@ fun parseUsageSnapshot(result: Any?): UsageSnapshotResponse? {
         devCreditsSpentMicros = num("dev_credits_spent_micros"),
         costUsd = doubleNum("cost_usd"),
         costStatus = string("cost_status"),
+        costSource = string("cost_source"),
         creditsLines = strings("credits_lines"),
     )
 }
+
+/** `session.usage` key → the `session.stats` key carrying the same value. */
+private val STATS_ALIASES =
+    mapOf(
+        "input" to "input_tokens",
+        "output" to "output_tokens",
+        "reasoning" to "reasoning_tokens",
+        "prompt" to "prompt_tokens",
+        "completion" to "completion_tokens",
+        "total" to "total_tokens",
+        "calls" to "api_calls",
+        "cache_read" to "cache_read_tokens",
+        "cache_write" to "cache_write_tokens",
+        "compressions" to "compression_count",
+        "cost_usd" to "estimated_cost_usd",
+        "context_used" to "context_tokens",
+        "context_max" to "context_length",
+        "avg_tps" to "tokens_per_s",
+    )

@@ -10,6 +10,7 @@ import com.m57.hermescontrol.data.local.AuthManager
 import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.data.local.HermesDatabase
 import com.m57.hermescontrol.data.local.SlashUsageStore
+import com.m57.hermescontrol.data.model.AccountUsageResponse
 import com.m57.hermescontrol.data.model.Attachment
 import com.m57.hermescontrol.data.model.BusySendMode
 import com.m57.hermescontrol.data.model.ModelCapabilities
@@ -24,6 +25,7 @@ import com.m57.hermescontrol.data.model.SessionTimelineEntry
 import com.m57.hermescontrol.data.model.UsageSnapshotResponse
 import com.m57.hermescontrol.data.model.launchCwd
 import com.m57.hermescontrol.data.model.parseContextBreakdown
+import com.m57.hermescontrol.data.model.parseSlashUsageAccountUsage
 import com.m57.hermescontrol.data.model.parseUsageSnapshot
 import com.m57.hermescontrol.data.model.reasoningSupport
 import com.m57.hermescontrol.data.model.startable
@@ -35,6 +37,7 @@ import com.m57.hermescontrol.data.remote.safeApiCall
 import com.m57.hermescontrol.data.remote.safeApiRead
 import com.m57.hermescontrol.data.repository.VoiceNoteRepository
 import com.m57.hermescontrol.data.session.ActiveSessionHolder
+import com.m57.hermescontrol.data.session.DeletedSessionEvents
 import com.m57.hermescontrol.data.session.ProfileSwitchCoordinator
 import com.m57.hermescontrol.data.ws.ChangeEvents
 import com.m57.hermescontrol.data.ws.CommandBlocklist
@@ -46,6 +49,8 @@ import com.m57.hermescontrol.data.ws.GateAdmission
 import com.m57.hermescontrol.data.ws.HermesProjectsSource
 import com.m57.hermescontrol.data.ws.HermesWsClient
 import com.m57.hermescontrol.data.ws.JsonRpcError
+import com.m57.hermescontrol.data.ws.MALFORMED_APPROVAL_CODE
+import com.m57.hermescontrol.data.ws.MALFORMED_APPROVAL_MESSAGE
 import com.m57.hermescontrol.data.ws.ProjectsSource
 import com.m57.hermescontrol.data.ws.StreamSegmentGate
 import com.m57.hermescontrol.data.ws.WsEvent
@@ -57,8 +62,10 @@ import com.m57.hermescontrol.data.ws.contract.ConfigSetParams
 import com.m57.hermescontrol.data.ws.contract.DESKTOP_SESSION_SOURCE
 import com.m57.hermescontrol.data.ws.contract.FileAttachParams
 import com.m57.hermescontrol.data.ws.contract.ImageAttachBytesParams
+import com.m57.hermescontrol.data.ws.contract.ImageAttachParams
 import com.m57.hermescontrol.data.ws.contract.ProcessStopParams
 import com.m57.hermescontrol.data.ws.contract.PromptBtwParams
+import com.m57.hermescontrol.data.ws.contract.PromptImageRef
 import com.m57.hermescontrol.data.ws.contract.RpcMethod
 import com.m57.hermescontrol.data.ws.contract.RpcMethods
 import com.m57.hermescontrol.data.ws.contract.SessionBranchParams
@@ -75,12 +82,14 @@ import com.m57.hermescontrol.data.ws.contract.SlashExecParams
 import com.m57.hermescontrol.data.ws.contract.SubagentInterruptParams
 import com.m57.hermescontrol.data.ws.contract.SubagentSteerParams
 import com.m57.hermescontrol.data.ws.contract.TypedRpcSender
+import com.m57.hermescontrol.data.ws.parseApprovalKindFields
 import com.m57.hermescontrol.data.ws.toAny
 import com.m57.hermescontrol.data.ws.toJsonElement
 import com.m57.hermescontrol.notification.ReplyNotificationTracker
 import com.m57.hermescontrol.notification.RequestNoticeCoordinator
 import com.m57.hermescontrol.notification.captureTurnBoundary
 import com.m57.hermescontrol.notification.correlationScopeId
+import com.m57.hermescontrol.notification.replyNotificationScopeId
 import com.m57.hermescontrol.profilelock.ProfileLock
 import com.m57.hermescontrol.share.IncomingShare
 import com.m57.hermescontrol.share.describeFailedShares
@@ -91,6 +100,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -114,17 +124,20 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.decodeFromJsonElement
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 private const val TAG = "ChatViewModel"
 private const val MESSAGE_PAGE_SIZE = 150
 private const val TIMELINE_PAGE_SIZE = 500
 private const val HISTORY_WINDOW_SIZE = 120
 private const val MAX_PENDING_RECEIPT_LOOKUPS = 8
+private const val ACCOUNT_USAGE_REFRESH_MS = 30_000L
 private const val VOICE_NOTE_OFFLINE_MESSAGE = "Voice note not sent — not connected"
 private const val VOICE_NOTE_EMPTY_MESSAGE = "No speech detected in the voice note"
 private const val VOICE_NOTE_FAILED_MESSAGE = "Voice note transcription failed"
@@ -167,23 +180,25 @@ private fun rpcResultMap(result: Any?): Map<*, *>? =
         else -> null
     }
 
+/** Exactly one of [encodedFile] (inline Base64 for the frame) or [staged] (already on the gateway). */
 private data class PreparedAttachment(
     val attachment: Attachment,
-    val encodedFile: File,
+    val encodedFile: File?,
+    val staged: GatewayStagedAttachment? = null,
 )
-
-private class QueuedAttachmentTooLargeException(
-    val attachment: Attachment,
-) : Exception("Attachment too large: ${attachment.name}")
 
 private sealed interface PrepareAttachmentResult {
     data class Success(
         val prepared: PreparedAttachment,
     ) : PrepareAttachmentResult
 
-    data object TooLarge : PrepareAttachmentResult
+    data class TooLarge(
+        val message: String,
+    ) : PrepareAttachmentResult
 
-    data object Unreadable : PrepareAttachmentResult
+    data class Unreadable(
+        val message: String,
+    ) : PrepareAttachmentResult
 }
 
 data class ChatUiState(
@@ -287,6 +302,11 @@ data class ChatUiState(
     // Fast mode / Priority processing state for the current session
     val fastMode: Boolean = false,
     val isFastModeChanging: Boolean = false,
+    // Daybreak: profile-wide `agent.daybreak` (issue #420). [daybreakEnabled] is the
+    // optimistic/confirmed display value; eligibility comes from catalog
+    // `capabilities.daybreak`, never from this flag.
+    val daybreakEnabled: Boolean = false,
+    val daybreakPending: Boolean = false,
     val terminalBackend: String? = null,
     // Context-window meter (issue #756): tokens currently used by the session
     // prompt (numerator) and the active model's full context window (denominator).
@@ -308,6 +328,8 @@ data class ChatUiState(
     val latestTps: Double? = null,
     /** Latest cumulative backend usage snapshot for the current session. */
     val sessionUsage: UsageSnapshotResponse? = null,
+    /** Provider account blocks for the current session route, when the gateway/provider supports them. */
+    val accountUsage: AccountUsageResponse? = null,
     // Attachment state
     val pendingAttachments: List<Attachment> = emptyList(),
     /** One-shot composer recovery after an attachment is rejected before send. */
@@ -332,6 +354,11 @@ data class ChatUiState(
     val killingProcessId: String? = null,
     // Session resume recovery (desktop parity: bounded auto-retry + error UI)
     val isSessionReady: Boolean = false,
+    /**
+     * A new chat without a server session yet (a draft, as on Desktop): the composer is enabled
+     * and `session.create` is sent only with the first action that needs a session.
+     */
+    val isDraftSession: Boolean = false,
     /** Project the not-yet-prompted chat will run in (#1527); null = default workspace. */
     val stagedProject: ProjectInfo? = null,
     /** Projects a new chat can start in, from `projects.list`; empty hides the picker. */
@@ -408,7 +435,15 @@ data class ClarifyUi(
     val questions: List<ClarifyQuestionUi> = emptyList(),
     val serverRequestId: String? = null,
     val lockedAnswers: Map<String, String> = emptyMap(),
+    /** Runtime session that asked; canonical `clarify.respond` must name it (#1779). */
+    val sessionId: String? = null,
+    /** Canonical owner prompt fence; non-null means `clarify.respond` uses the canonical params. */
+    val executionGeneration: Int? = null,
 ) {
+    /** Every id that names this request: the server request id and the clarify/prompt id. */
+    val requestIds: Set<String>
+        get() = setOfNotNull(serverRequestId, clarifyId)
+
     /**
      * Normalized list of questions to display. Guarantees at least one question
      * entry even for legacy single-question clarify events.
@@ -527,6 +562,7 @@ class ChatViewModel(
     private val voiceNoteRepository: VoiceNoteRepository = VoiceNoteRepository(),
     internal val onCompressionHistoryReplacedForTest: (() -> Unit)? = null,
     private val projectsSource: ProjectsSource = HermesProjectsSource(),
+    private val attachmentStager: ChatAttachmentStager = HttpChatAttachmentStager(),
 ) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, startCleanup = true)
 
@@ -635,6 +671,13 @@ class ChatViewModel(
     private val sessionRequestById = ConcurrentHashMap<String, SessionRequest>()
     private val branchWholeRequests = ConcurrentHashMap<String, PendingBranchRequest>()
     private val outgoingRequestById = ConcurrentHashMap<String, String>()
+
+    /**
+     * #1779: ids of clarify requests this client answered or saw settle. Replays
+     * (`open_requests`, `pending_clarify`, event catch-up) can re-deliver a request
+     * after it closed; a card for one of these ids is never shown again.
+     */
+    private val settledClarifyIds = SettledClarifyIds()
     private val acceptedTurnEpochById = ConcurrentHashMap<String, Long>()
     private val hardInterruptRequestById = ConcurrentHashMap<String, HardInterruptRequest>()
     private val queuedStagingIds = ConcurrentHashMap.newKeySet<String>()
@@ -642,6 +685,10 @@ class ChatViewModel(
     private val pendingSendReservations = mutableListOf<PendingSendReservation>()
     private var pendingSendReservationJob: Job? = null
     private var queueDrainJob: Job? = null
+
+    /** A host plugin paused the reply (`message.complete` `paused`) and will continue it itself. */
+    private var replyPaused = false
+    private var replyPauseJob: Job? = null
     private var mainTurnBusy = false
         set(busy) {
             field = busy
@@ -688,6 +735,47 @@ class ChatViewModel(
     private var pendingInitialPrompt: PendingPrompt? = null
     private var pendingNewConversationSend: PendingSend? = null
 
+    /**
+     * True while the new chat is a draft: no session exists on the server yet. A gateway with a
+     * session authority saves the session when `session.create` is sent. Creating one on connect,
+     * on a profile switch or on "+" would fill History with empty sessions. As on Desktop
+     * (`createBackendSessionForSend`), the first action that needs a session creates it.
+     */
+    private var draftSession = false
+
+    /** Actions that wait for the draft's session. They run after the `session.create` reply. */
+    private val afterDraftMintActions = mutableListOf<() -> Unit>()
+
+    /**
+     * A model picked in the draft. It is sent in `session.create` (model and provider), as on
+     * Desktop. [labelBeforePick] is the model label the draft showed before the first pick,
+     * so a model reset can put it back without any request.
+     */
+    private data class DraftModelPick(
+        val provider: String,
+        val model: String,
+        val labelBeforePick: String?,
+    )
+
+    private var draftModelPick: DraftModelPick? = null
+
+    /** Reasoning level and fast mode picked in the draft. They are also sent in `session.create`. */
+    private var draftReasoning: String? = null
+    private var draftFast: Boolean? = null
+
+    /** The draft settings sent with a `session.create` that has no reply yet. */
+    private data class DraftSettings(
+        val modelPick: DraftModelPick?,
+        val reasoning: String?,
+        val fast: Boolean?,
+    )
+
+    /**
+     * Set while a `session.create` sent from a draft waits for its reply. If the create fails or
+     * the socket drops first, these settings go back into the draft so the user can try again.
+     */
+    private var mintInFlight: DraftSettings? = null
+
     /** Shared content waiting for the new session it was routed to (#1601); survives session resets. */
     private var stagedShare: IncomingShare? = null
 
@@ -703,6 +791,15 @@ class ChatViewModel(
      * 4007 "failed to load session" popup after tab switches).
      */
     private var sessionHasServerPresence = false
+
+    /**
+     * True when the current session was created by the session authority's `session.create`.
+     * That reply carries `authority_epoch`, and the gateway saves the session at once, not on the
+     * first prompt. After a reconnect the app must resume this session. If it created a new one,
+     * every trip to the background would leave an empty session in History.
+     * Only [handleGatewayReady] reads this flag. It does not change [sessionHasServerPresence].
+     */
+    private var createdSessionPersisted = false
 
     /** Dedupe guard for [recoverGoneSession] (WS reject + REST 404 land together). */
     private var sessionGoneRecoveryInFlight = false
@@ -883,6 +980,10 @@ class ChatViewModel(
     }
 
     private val wsClient = HermesWsClient
+    private var accountUsageJob: Job? = null
+    private var accountUsageLastFetchKey: String? = null
+    private var accountUsageLastFetchMs: Long = 0L
+    private val accountUsageRequestSequence = AtomicLong(0L)
 
     // ── Session persistence ──────────────────────────────────────────────
     private val repo: ChatPersistenceRepository = repo
@@ -914,6 +1015,8 @@ class ChatViewModel(
             getApplication = { getApplication() },
             scope = viewModelScope,
             ioDispatcher = ioDispatcher,
+            // Gated mode: an expired cookie needs a sign-in; token mode already refreshed and retried.
+            onSessionExpired = { if (AuthManager.isGatedMode()) relogin.open() },
         )
 
     /** In-chat re-login dialog: matches the gateway's sign-in providers (issue #1641). */
@@ -922,7 +1025,7 @@ class ChatViewModel(
             scope = viewModelScope,
             backend =
                 com.m57.hermescontrol.data.remote
-                    .ChatReloginAuthenticator(ioDispatcher = ioDispatcher),
+                    .ChatReloginAuthenticator(context = application.applicationContext, ioDispatcher = ioDispatcher),
             browserErrorText = { result ->
                 com.m57.hermescontrol.ui.authlogin
                     .browserLoginErrorText(getApplication(), result)
@@ -941,10 +1044,10 @@ class ChatViewModel(
             wsSend = { params, onSent -> wsClient.send(RpcMethods.CONFIG_SET, params, onSent) },
             trackRequest = { id, method -> trackRequest(id, method) },
             addAssistantMessage = { text -> addAssistantMessage(text) },
-            handleSlashCommand = { cmd -> handleSlashCommand(cmd) },
             fetchContextUsage = { fetchContextUsage() },
             onModelSwitchInitiated = { onModelSwitchInitiated() },
             wsRequest = { params -> wsClient.call(RpcMethods.CONFIG_SET, params) },
+            wsGetRequest = { params -> wsClient.call(RpcMethods.CONFIG_GET, params) },
         ).apply {
             attachScopeObserver(viewModelScope)
         }
@@ -987,6 +1090,8 @@ class ChatViewModel(
             wsClient = wsClient,
             trackRequest = { id, method -> trackRequest(id, method) },
             respondToServerRequest = { id, result -> wsClient.respondToServerRequest(id, result) },
+            markClarifySettled = { ids -> settledClarifyIds.addAll(ids) },
+            isClarifySettled = { id -> id in settledClarifyIds },
         )
 
     private val subagentsDelegate =
@@ -1135,6 +1240,12 @@ class ChatViewModel(
                     activeHydrationRequestSequence = ++hydrationRequestSequence
                     // Preserve metadata so late results and errors are rejected as stale.
                     sessionGeneration++
+                    // The reply of a draft's session.create is lost with the socket: reopen the draft
+                    // with its settings and give the first prompt back to the composer.
+                    if (mintInFlight != null) {
+                        restorePendingInitialPrompt(null)
+                        reopenDraftAfterFailedCreate()
+                    }
                     queueDrainJob?.cancel()
                     queueDrainJob = null
                     // #129: invalidate and cancel paged work together, including its busy flags.
@@ -1155,6 +1266,17 @@ class ChatViewModel(
                 }
             }
         }
+        // A session was deleted in History. Stop replaying it after a reconnect.
+        // If it is the open chat, leave it: every poll for it would fail with 4001 not_found or 404.
+        viewModelScope.launch {
+            DeletedSessionEvents.events.collect { ids ->
+                val openDeleted = _uiState.value.currentSessionId in ids
+                // Older gateways name events by runtime id, which can differ from the stored id.
+                val runtimeId = runtimeSessionId.takeIf { openDeleted }
+                wsClient.forgetDeletedSessions(if (runtimeId != null) ids + runtimeId else ids)
+                if (openDeleted) createNewSession(setLoading = false)
+            }
+        }
         // Desktop parity (requestFreshSession): when the profile switch
         // coordinator fires, wipe the open conversation. The re-dialed socket
         // then delivers gateway.ready → handleGatewayReady loads the new
@@ -1171,6 +1293,7 @@ class ChatViewModel(
                     refreshProjectsJob = null
                     pendingGoneSessionNotice = false
                     sessionHasServerPresence = false
+                    createdSessionPersisted = false
                     resetSessionState(sessionId = null, title = "", isLoading = true)
                 }
         }
@@ -1189,6 +1312,7 @@ class ChatViewModel(
                     refreshProjectsJob = null
                     pendingGoneSessionNotice = false
                     sessionHasServerPresence = false
+                    createdSessionPersisted = false
                     resetSessionState(sessionId = null, title = "", isLoading = true)
                 }
         }
@@ -1280,7 +1404,8 @@ class ChatViewModel(
         modelSwitchDelegate.preloadModelOptions()
         val currentId = _uiState.value.currentSessionId
         if (currentId != null) {
-            if (sessionHasServerPresence) {
+            // The gateway saved this session when it was created, so resume it. Do not create another.
+            if (sessionHasServerPresence || createdSessionPersisted) {
                 resumeSession(currentId, sessionGeneration)
             } else {
                 // Issue #969: No server-side row yet — the gateway dropped the
@@ -1294,6 +1419,9 @@ class ChatViewModel(
             if (!initial.isNullOrBlank()) {
                 initialSessionId = null
                 switchSession(initial)
+            } else if (draftSession) {
+                // A draft is already open and has no session. Create nothing and reset nothing,
+                // so the typed text and the attachments are kept.
             } else if (AuthManager.isRestoreLastSession()) {
                 val restoredId = AuthManager.getLastOpenedSessionId()
                 if (!restoredId.isNullOrBlank()) {
@@ -1308,6 +1436,11 @@ class ChatViewModel(
     }
 
     private fun handleWsEvent(event: WsEvent) {
+        // #1779: a re-delivered clarify for a request that already closed must not
+        // re-create its card (or stop the typing indicator of the running turn).
+        if (event is WsEvent.ClarifyRequest && isClosedClarify(event)) return
+        // Clarify ids are unique per request, so record a close from any session.
+        if (event is WsEvent.ClarifyExpire) event.clarifyId?.let { settledClarifyIds.add(it) }
         // Filter explicitly scoped terminal/start events before buffer resets and reduction.
         // Legacy unscoped failures are ambiguous across sessions, so fail closed: gateways
         // must include session_id for failed replies to be surfaced by this client.
@@ -1402,6 +1535,7 @@ class ChatViewModel(
         // finalized/orphan message carries the latest reasoning text.
         when (effectiveEvent) {
             is WsEvent.MessageStart,
+            is WsEvent.MessageInterim,
             is WsEvent.MessageComplete,
             is WsEvent.MessageDone,
             is WsEvent.ToolStart,
@@ -1416,23 +1550,27 @@ class ChatViewModel(
         val isStaleTurnUsage = activeTurnModelGeneration != modelGeneration
         val allowModelUpdate = !isSwitchPending && !isStaleTurnUsage
 
-        val oldModel = _uiState.value.currentSessionModel
-
-        // First, let the reducer compute the new state and any effects
-        val result =
-            ChatWsEventReducer.reduce(
-                _uiState.value,
-                _streamingState.value,
-                effectiveEvent,
-                runtimeSessionId ?: _uiState.value.currentSessionId,
-                // #1696: resolve MEDIA: directives inside the reduction so every
-                // seal path derives attachments synchronously.
-                mediaUrl = ::gatewayMediaUrl,
-                allowModelUpdate = allowModelUpdate,
-            )
-
-        // Apply the new state
-        _uiState.update { result.state }
+        // Reduce inside update {} so the result is applied to the state it was
+        // computed from. A concurrent off-main write (e.g. context detail on ioDispatcher)
+        // makes the CAS fail and re-runs the pure reducer on the fresh state instead of
+        // being overwritten by a stale snapshot. Only the winning attempt is kept.
+        var oldModel: String? = null
+        lateinit var result: ReducerResult
+        _uiState.update { current ->
+            oldModel = current.currentSessionModel
+            result =
+                ChatWsEventReducer.reduce(
+                    current,
+                    _streamingState.value,
+                    effectiveEvent,
+                    runtimeSessionId ?: current.currentSessionId,
+                    // #1696: resolve MEDIA: directives inside the reduction so every
+                    // seal path derives attachments synchronously.
+                    mediaUrl = ::gatewayMediaUrl,
+                    allowModelUpdate = allowModelUpdate,
+                )
+            result.state
+        }
         _streamingState.update { result.streamingState }
 
         confirmModelIfChanged(oldModel, result.state.currentSessionModel)
@@ -1477,6 +1615,7 @@ class ChatViewModel(
 
             is WsEvent.MessageStart -> {
                 if (isCurrentSession(event.sessionId)) {
+                    if (replyPaused) continueReplyPause()
                     mainTurnEpoch++
                     mainTurnBusy = true
                     activeTurnModelGeneration = modelGeneration
@@ -1490,6 +1629,11 @@ class ChatViewModel(
 
             is WsEvent.MessageComplete -> {
                 if (isCurrentSession(event.sessionId)) {
+                    if (event.paused) {
+                        pauseReply()
+                    } else if (replyPaused) {
+                        endReplyPause(continued = true)
+                    }
                     mainTurnBusy = false
                     lastMainCompletionAt = System.currentTimeMillis()
                     event.sessionId?.let { sid ->
@@ -1511,6 +1655,11 @@ class ChatViewModel(
                     refreshSendReceipts()
                 }
                 streamingController.resetStreaming()
+            }
+
+            is WsEvent.MessageInterim -> {
+                if (isCurrentSession(event.sessionId)) mainTurnBusy = true
+                streamingController.clearStreamingBuffers()
             }
 
             is WsEvent.ToolStart -> {
@@ -1647,6 +1796,16 @@ class ChatViewModel(
         }
     }
 
+    private fun isClosedClarify(event: WsEvent.ClarifyRequest): Boolean {
+        val ids = listOfNotNull(event.serverRequestId, event.clarifyId)
+        if (ids.any(::isClosedClarifyId)) return true
+        // A replay whose locked answers cover every question has nothing left to ask.
+        return event.questions.isNotEmpty() && event.lockedAnswers.keys.containsAll(event.questions.map { it.qid })
+    }
+
+    /** True when the request is answered, closed, or its answers are in flight (#1815). */
+    private fun isClosedClarifyId(id: String): Boolean = id in settledClarifyIds || clarifyDelegate.isSubmitting(id)
+
     /** Route the generic transport event into the existing prompt delegates. */
     private fun handleServerRequest(request: WsEvent.ServerRequest) {
         val params = request.params
@@ -1678,12 +1837,21 @@ class ChatViewModel(
                             multiSelect = map["multi_select"] as? Boolean ?: false,
                         )
                     }
+                // Replay `answers` keys include skipped (null) questions: every key is answered.
+                val answeredQids = (params["answers"] as? Map<*, *>)?.keys?.filterIsInstance<String>().orEmpty()
+                if (questions.isNotEmpty() && answeredQids.containsAll(questions.map { it.qid })) {
+                    settledClarifyIds.add(request.id)
+                    return
+                }
                 val first = questions.firstOrNull()
                 handleWsEvent(
                     WsEvent.ClarifyRequest(
                         text = first?.question ?: params["question"] as? String,
                         options = first?.choices ?: (params["choices"] as? List<*>)?.filterIsInstance<String>(),
-                        clarifyId = params["clarify_id"] as? String ?: params["request_id"] as? String,
+                        clarifyId =
+                            params["clarify_id"] as? String
+                                ?: params["request_id"] as? String
+                                ?: params["prompt_id"] as? String,
                         sessionId = sessionId,
                         questionId = first?.qid,
                         multiSelect = first?.multiSelect ?: (params["multi_select"] as? Boolean ?: false),
@@ -1695,6 +1863,17 @@ class ChatViewModel(
             }
 
             "approval" -> {
+                // A folder/site request that names no folder or site is refused: no card, no ack.
+                val kindFields = parseApprovalKindFields(params)
+                if (kindFields == null) {
+                    wsClient.respondToServerRequestError(
+                        request.id,
+                        MALFORMED_APPROVAL_CODE,
+                        MALFORMED_APPROVAL_MESSAGE,
+                    )
+                    return
+                }
+
                 @Suppress("UNCHECKED_CAST")
                 val choices = (params["choices"] as? List<*>)?.filterIsInstance<String>()
                 handleWsEvent(
@@ -1708,6 +1887,12 @@ class ChatViewModel(
                         choices = choices,
                         allowPermanent = params["allow_permanent"] as? Boolean,
                         smartDenied = params["smart_denied"] as? Boolean,
+                        kind = kindFields.kind,
+                        path = kindFields.path,
+                        access = kindFields.access,
+                        host = kindFields.host,
+                        label = kindFields.label,
+                        risk = kindFields.risk,
                     ),
                 )
             }
@@ -1793,7 +1978,12 @@ class ChatViewModel(
     private fun handleServerRequestCancelled(event: WsEvent.ServerRequestCancelled) {
         when (event.method) {
             "clarify" -> {
-                if (_uiState.value.clarifyRequest?.serverRequestId == event.id) {
+                // Any reason (resolved, timeout, interrupted) closes the request for good.
+                settledClarifyIds.add(event.id)
+                if (_uiState.value.clarifyRequest
+                        ?.requestIds
+                        ?.contains(event.id) == true
+                ) {
                     _uiState.update { it.copy(clarifyRequest = null) }
                     streamingController.resetStreaming()
                 }
@@ -1899,7 +2089,10 @@ class ChatViewModel(
         // Session info pushed by backend when config changes
         // (model switch, reasoning level, etc.)
         if (info != null) {
-            (info["running"] as? Boolean)?.let { mainTurnBusy = it }
+            (info["running"] as? Boolean)?.let { running ->
+                mainTurnBusy = running
+                if (!isAwaitingUserInput(info)) reconcileServerRunState(running)
+            }
             if (info.containsKey("cwd")) {
                 val projectId = (info["project"] as? Map<*, *>)?.get("id") as? String
                 _uiState.update { it.copy(sessionProjectId = projectId) }
@@ -2020,7 +2213,8 @@ class ChatViewModel(
         payload: Map<*, *>,
         sessionId: String?,
     ) {
-        val clarifyId = (payload["clarify_id"] ?: payload["request_id"]) as? String
+        val clarifyId = (payload["clarify_id"] ?: payload["request_id"] ?: payload["prompt_id"]) as? String
+        if (clarifyId != null && isClosedClarifyId(clarifyId)) return
         if (clarifyId != null && _uiState.value.clarifyRequest?.clarifyId == clarifyId) {
             // Already on screen — avoid clobbering in-progress answer state.
             return
@@ -2068,6 +2262,25 @@ class ChatViewModel(
             val params = replay["params"] as? Map<String, Any?> ?: continue
             if (params["session_id"] != runtimeId) continue
             handleServerRequest(WsEvent.ServerRequest(id, "clarify", params, replayed = true))
+            if (_uiState.value.clarifyRequest != null) return
+        }
+    }
+
+    /**
+     * Canonical owners list still-pending one-question prompts in the resume `prompts`
+     * snapshot (`{kind:"clarify", prompt_id, execution_generation, question, choices}`).
+     * Surface a clarify one when no card is on screen (#1779).
+     */
+    private fun restoreResumeClarifyPrompt(
+        result: Map<String, Any?>,
+        runtimeId: String,
+    ) {
+        if (_uiState.value.clarifyRequest != null) return
+        val prompts = result["prompts"] as? List<*> ?: return
+        for (item in prompts) {
+            val prompt = item as? Map<*, *> ?: continue
+            if (prompt["kind"] != "clarify") continue
+            surfacePendingClarify(prompt, runtimeId)
             if (_uiState.value.clarifyRequest != null) return
         }
     }
@@ -2242,12 +2455,16 @@ class ChatViewModel(
                 }
                 val storageId = resultMap["stored_session_id"] as? String ?: runtimeId
                 runtimeSessionId = runtimeId
+                mintInFlight = null
                 connectionOperationDelegate.bindSession(runtimeId)
                 fetchCommandCatalog()
                 // The gateway persists the row lazily on the first prompt —
                 // do not resume this key until presence is confirmed.
                 sessionHasServerPresence = false
+                // A reply with `authority_epoch` comes from the session authority, which already saved the session.
+                createdSessionPersisted = resultMap.containsKey("authority_epoch")
                 sessionGoneRecoveryInFlight = false
+                cancelAccountUsageRefresh()
                 _uiState.update {
                     it.copy(
                         currentSessionId = storageId,
@@ -2262,6 +2479,7 @@ class ChatViewModel(
                         contextDetailError = null,
                         compressionCount = null,
                         sessionUsage = null,
+                        accountUsage = null,
                         isCompressing = false,
                         compressionStatus = null,
                     )
@@ -2319,6 +2537,11 @@ class ChatViewModel(
                         ),
                     )
                 }
+
+                // Run the draft actions (for example a slash command) that waited for this session.
+                val deferred = afterDraftMintActions.toList()
+                afterDraftMintActions.clear()
+                deferred.forEach { it() }
             }
 
             WsMethods.SESSION_BRANCH,
@@ -2344,9 +2567,16 @@ class ChatViewModel(
                 resumedGeneration = generation
                 ActiveSessionHolder.set(runtimeId, storageId)
                 sessionHasServerPresence = false
+                createdSessionPersisted = false
                 sessionGoneRecoveryInFlight = false
                 addSystemMessage("Session branched", persist = true)
-                loadSessionMessages(storageId, generation)
+                if (resultMap["branched_session_id"] is String) {
+                    // #541: the authority creates a stored child, not a subscription for this socket.
+                    // Resume it to bind its events and publish readiness only after hydration + ack.
+                    resumeSession(storageId, generation)
+                } else {
+                    loadSessionMessages(storageId, generation)
+                }
                 loadSessions()
                 fetchContextUsage()
             }
@@ -2390,7 +2620,9 @@ class ChatViewModel(
                 Log.i(TAG, "session.resume bound runtime after ${resumeElapsedMs()}ms")
                 connectionOperationDelegate.bindSession(runtimeId)
                 fetchCommandCatalog()
-                mainTurnBusy = resultMap["running"] as? Boolean ?: false
+                val running = resultMap["running"] as? Boolean
+                mainTurnBusy = running ?: false
+                if (running != null && !isAwaitingUserInput(resultMap)) reconcileServerRunState(running)
                 // Resume succeeded — the gateway confirmed the DB row.
                 sessionHasServerPresence = true
 
@@ -2488,6 +2720,7 @@ class ChatViewModel(
                     )
                 }
                 restoreResumeClarifyRequest(resultMap, runtimeId)
+                restoreResumeClarifyPrompt(resultMap, runtimeId)
                 val activeSessionId = runtimeSessionId ?: sessionId
                 // Reconnect replay: the backend-owned connector operation is
                 // authoritative and uses the same full snapshot as the live
@@ -2778,20 +3011,8 @@ class ChatViewModel(
 
         if (method == WsMethods.SESSION_CREATE) {
             pendingNewConversationSend = null
-            val pending = pendingInitialPrompt
-            pendingInitialPrompt = null
-            publishPendingSends()
-            if (pending != null) {
-                _uiState.update {
-                    it.copy(
-                        messages = it.messages.filterNot { message -> message.id == pending.userMessage.id },
-                        pendingAttachments = pending.attachments + it.pendingAttachments,
-                        composerTextToRestore = pending.text,
-                        isAgentTyping = false,
-                        errorMessage = "Failed to create session: $errorMsg",
-                    )
-                }
-            }
+            restorePendingInitialPrompt("Failed to create session: $errorMsg")
+            reopenDraftAfterFailedCreate()
         }
 
         if (method == WsMethods.SESSION_BRANCH_WHOLE) {
@@ -2821,16 +3042,57 @@ class ChatViewModel(
             it.copy(
                 isLoading = false,
                 errorMessage = "Error ($method): $errorMsg",
-                resumeError = if (method == WsMethods.SESSION_CREATE) errorMsg else it.resumeError,
+                // A draft that was reopened stays usable, so it shows no resume error.
+                resumeError = if (method == WsMethods.SESSION_CREATE && !draftSession) errorMsg else it.resumeError,
             )
         }
+    }
+
+    /**
+     * Takes back the first prompt that waited for a `session.create` that failed: the message
+     * bubble is removed and its text and attachments return to the composer.
+     */
+    private fun restorePendingInitialPrompt(errorMessage: String?) {
+        val pending = pendingInitialPrompt
+        pendingInitialPrompt = null
+        publishPendingSends()
+        if (pending == null) return
+        _uiState.update {
+            it.copy(
+                messages = it.messages.filterNot { message -> message.id == pending.userMessage.id },
+                pendingAttachments = pending.attachments + it.pendingAttachments,
+                composerTextToRestore = pending.text,
+                isAgentTyping = false,
+                errorMessage = errorMessage ?: it.errorMessage,
+            )
+        }
+    }
+
+    /**
+     * After a failed `session.create` that was sent from a draft, opens the draft again with the
+     * settings it had. Actions queued in [afterDraftMintActions] stay queued and run after the
+     * next successful create.
+     */
+    private fun reopenDraftAfterFailedCreate() {
+        val settings = mintInFlight ?: return
+        mintInFlight = null
+        draftSession = true
+        draftModelPick = settings.modelPick
+        draftReasoning = settings.reasoning
+        draftFast = settings.fast
+        _uiState.update { it.copy(isDraftSession = true, resumeError = null) }
     }
 
     // ── Send message ─────────────────────────────────────────────────────
 
     /** Authenticated gateway URL for a host `MEDIA:` path; kept out of the pure mapper (#1337). */
     private fun gatewayMediaUrl(path: String): String? =
-        GatewayFileClient.buildMediaUrl(AuthManager.getBaseUrl(), AuthManager.getToken().orEmpty(), path)
+        GatewayFileClient.buildMediaUrl(
+            AuthManager.getBaseUrl(),
+            AuthManager.getToken().orEmpty(),
+            path,
+            AuthManager.activeProfileId.value,
+        )
 
     private fun sendScope(): String =
         listOf(
@@ -3043,6 +3305,7 @@ class ChatViewModel(
                     dispatchPrompt(
                         text = staged.text,
                         attachments = staged.attachments,
+                        composerAttachments = reservation.pending.attachments,
                         wasStreaming = reservation.wasStreaming,
                         storageSessionId = owner.storageSessionId,
                         agentSessionId = owner.agentSessionId,
@@ -3072,16 +3335,9 @@ class ChatViewModel(
                             messages = state.messages.filterNot { it.id == reservation.pending.id },
                             pendingAttachments = reservation.pending.attachments + state.pendingAttachments,
                             composerTextToRestore = reservation.pending.text,
-                            errorMessage =
-                                if (e is QueuedAttachmentTooLargeException) {
-                                    attachmentTooLargeMessage(e.attachment)
-                                } else {
-                                    "Could not retain attachment"
-                                },
+                            errorMessage = "Could not retain attachment",
                         )
                     }
-                } else if (e is QueuedAttachmentTooLargeException) {
-                    _uiState.update { it.copy(errorMessage = attachmentTooLargeMessage(e.attachment)) }
                 }
                 publishPendingSends()
             }
@@ -3255,6 +3511,7 @@ class ChatViewModel(
         val runtimeId = runtimeSessionId ?: return
         val scope = sendScope()
         if (mainTurnBusy ||
+            replyPaused ||
             !_uiState.value.isSessionReady ||
             wsClient.connectionStatus.value != ConnectionStatus.CONNECTED
         ) {
@@ -3301,14 +3558,7 @@ class ChatViewModel(
                     ).join()
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
-                    failOutgoingBeforeSubmit(
-                        next.id,
-                        if (e is QueuedAttachmentTooLargeException) {
-                            attachmentTooLargeMessage(e.attachment)
-                        } else {
-                            "Could not retain queued attachment"
-                        },
-                    )
+                    failOutgoingBeforeSubmit(next.id, "Could not retain queued attachment")
                 } finally {
                     if (queueDrainJob === currentCoroutineContext()[Job]) {
                         queueDrainJob = null
@@ -3337,18 +3587,8 @@ class ChatViewModel(
                     try {
                         val input = context.contentResolver.openInputStream(uri) ?: error("Attachment unavailable")
                         input.use { source ->
-                            partial.outputStream().use { output ->
-                                val buffer = ByteArray(8192)
-                                while (true) {
-                                    val count = source.read(buffer)
-                                    if (count < 0) break
-                                    copied += count
-                                    if (copied > attachment.sourceByteLimit()) {
-                                        throw QueuedAttachmentTooLargeException(attachment)
-                                    }
-                                    output.write(buffer, 0, count)
-                                }
-                            }
+                            // No size cap: the gateway enforces its own limit when the snapshot is sent.
+                            partial.outputStream().use { output -> copied = source.copyTo(output) }
                         }
                         if (!partial.renameTo(target)) error("Could not save attachment snapshot")
                         attachment.copy(uri = Uri.fromFile(target).toString(), size = copied)
@@ -3490,7 +3730,8 @@ class ChatViewModel(
             }
             return
         }
-        createNewSession(project = _uiState.value.stagedProject)
+        // The carried-over send is dispatched from the session.create reply, so create the session now.
+        createNewSession(project = _uiState.value.stagedProject, mintNow = true)
         pendingNewConversationSend = row
     }
 
@@ -3667,9 +3908,9 @@ class ChatViewModel(
      *    queue the prompt into [pendingInitialPrompt] to be dispatched as soon as
      *    SESSION_CREATE resolves (issue #969).
      * 4. Persist user message to DB
-     * 5. For each image → await `image.attach_bytes` (requires session_id)
+     * 5. Upload images; legacy queues them, session authority returns refs for this turn
      * 6. For each file → await `file.attach` (requires session_id), collect @file: refs
-     * 7. Send `prompt.submit` with text + @file: refs — images auto-picked up by backend
+     * 7. Send `prompt.submit` with text + @file: refs and any authority image refs
      */
     fun sendMessage(
         text: String,
@@ -3686,21 +3927,13 @@ class ChatViewModel(
                 openModelPicker()
                 return true
             }
-            handleSlashCommand(trimmed)
+            // A command that needs a session creates the draft's session first. Local commands do not.
+            if (slashNeedsSession(trimmed)) {
+                runWithSession { handleSlashCommand(trimmed) }
+            } else {
+                handleSlashCommand(trimmed)
+            }
             return true
-        }
-
-        val oversizedAttachment =
-            _uiState.value.pendingAttachments.firstOrNull {
-                it.size > it.sourceByteLimit()
-            }
-        if (oversizedAttachment != null) {
-            _uiState.update {
-                it.copy(
-                    errorMessage = attachmentTooLargeMessage(oversizedAttachment),
-                )
-            }
-            return false
         }
 
         val attachments = _uiState.value.pendingAttachments.toList()
@@ -3717,10 +3950,15 @@ class ChatViewModel(
                     it.state == PendingSendState.SENDING
             } ||
                 hasPendingSendReservation(sendScope(), _uiState.value.currentSessionId)
-        val busy = wasStreaming || hasOutstandingDelivery
+        val busy = wasStreaming || hasOutstandingDelivery || replyPaused
         val selectedMode = modeOverride ?: _uiState.value.busySendMode
         val mode =
             when {
+                // The paused reply continues by itself: a send waits in the local queue, never steers or interrupts it.
+                replyPaused -> {
+                    BusySendMode.QUEUE
+                }
+
                 selectedMode == BusySendMode.INTERRUPT && !wasStreaming && hasOutstandingDelivery -> {
                     BusySendMode.QUEUE
                 }
@@ -3829,6 +4067,8 @@ class ChatViewModel(
             pendingInitialPrompt =
                 PendingPrompt(text, attachments, wasStreaming, userMessage, createdAt, clickedMainTurnEpoch)
             publishPendingSends()
+            // This is the first message of a draft: create the session now.
+            mintDraftSession()
             return true
         }
 
@@ -4006,11 +4246,75 @@ class ChatViewModel(
         }
     }
 
+    /** `message.complete` `paused`: hold sends in the local queue until the continuation completes (or the cap passes). */
+    private fun pauseReply() {
+        replyPaused = true
+        armReplyPauseCap()
+    }
+
+    /** The continuation's `message.start` arrived: drop "Continuing…", keep holding sends until it completes. */
+    private fun continueReplyPause() {
+        removeContinuingNotice(restoreStopped = false)
+        armReplyPauseCap()
+    }
+
+    private fun armReplyPauseCap() {
+        replyPauseJob?.cancel()
+        val generation = sessionGeneration
+        replyPauseJob =
+            viewModelScope.launch {
+                delay(REPLY_PAUSE_CAP_MS)
+                if (generation == sessionGeneration && replyPaused) endReplyPause(continued = false)
+            }
+    }
+
+    /**
+     * End the pause. [continued] false (cap passed, or Stop) means the reply never went on: its notice reads as
+     * stopped again. Queued sends then go as their own turn.
+     */
+    private fun endReplyPause(
+        continued: Boolean,
+        drain: Boolean = true,
+    ) {
+        replyPauseJob?.cancel()
+        replyPauseJob = null
+        replyPaused = false
+        removeContinuingNotice(restoreStopped = !continued)
+        if (drain) drainPendingQueue()
+    }
+
+    private fun removeContinuingNotice(restoreStopped: Boolean) {
+        _uiState.update { state ->
+            if (state.messages.none { it.role == MessageRole.SYSTEM && it.content == GatewayNotice.CONTINUING }) {
+                state
+            } else {
+                state.copy(
+                    messages =
+                        state.messages.mapNotNull {
+                            if (it.role == MessageRole.SYSTEM && it.content == GatewayNotice.CONTINUING) {
+                                if (restoreStopped) {
+                                    it.copy(
+                                        content = GatewayNotice.OPERATION_INTERRUPTED_TEXT,
+                                    )
+                                } else {
+                                    null
+                                }
+                            } else {
+                                it
+                            }
+                        },
+                )
+            }
+        }
+    }
+
     private fun canSubmitMessage(): Boolean =
         _uiState.value.pendingReasoningLevel == null &&
             wsClient.connectionStatus.value == ConnectionStatus.CONNECTED &&
             (
                 (_uiState.value.isSessionReady && runtimeSessionId != null) ||
+                    // Draft: sending the first message creates the session (see sendMessage).
+                    (draftSession && pendingInitialPrompt == null) ||
                     (
                         _uiState.value.currentSessionId == null &&
                             pendingInitialPrompt == null &&
@@ -4024,6 +4328,8 @@ class ChatViewModel(
     private fun dispatchPrompt(
         text: String,
         attachments: List<Attachment>,
+        // What a refused send gives back to the composer: the picked files, not private snapshots.
+        composerAttachments: List<Attachment> = attachments,
         wasStreaming: Boolean,
         storageSessionId: String,
         agentSessionId: String,
@@ -4063,7 +4369,11 @@ class ChatViewModel(
         // PR #1254: callers draining FIFO work retain ownership until preparation/enqueue ends.
         return viewModelScope.launch(ioDispatcher) {
             val fileRefs = mutableListOf<String>()
+            val imageRefs = mutableListOf<PromptImageRef>()
+            val hasImages = attachments.any { it.isImage }
+            val authorityImages = hasImages && wsClient.sessionAuthority
             val preparedAttachments = mutableListOf<PreparedAttachment>()
+            val keptStagingPaths = mutableSetOf<String>()
             var receiptCommitted = outboundAlreadyStarted
             var outboundStarted = outboundAlreadyStarted
             var submitted = false
@@ -4100,7 +4410,7 @@ class ChatViewModel(
                             preparedAttachments += result.prepared
                         }
 
-                        PrepareAttachmentResult.TooLarge -> {
+                        is PrepareAttachmentResult.TooLarge -> {
                             if (!outboundStarted) {
                                 restoreKnownUnsentReceipt(
                                     attemptedReceipt,
@@ -4111,12 +4421,13 @@ class ChatViewModel(
                             if (!outboundStarted && rollbackReceipt != null) {
                                 withCurrentSendOwner(owner) {
                                     removeUnconfirmedBubble(msgToPersist.id)
-                                    _uiState.update { it.copy(errorMessage = attachmentTooLargeMessage(attachment)) }
+                                    _uiState.update { it.copy(errorMessage = result.message) }
                                 }
                             } else {
                                 rejectOversizedAttachment(
                                     attachment,
-                                    attachments,
+                                    result.message,
+                                    composerAttachments,
                                     msgToPersist,
                                     wasStreaming,
                                     dispatchGeneration,
@@ -4125,7 +4436,7 @@ class ChatViewModel(
                             return@launch
                         }
 
-                        PrepareAttachmentResult.Unreadable -> {
+                        is PrepareAttachmentResult.Unreadable -> {
                             if (!outboundStarted) {
                                 restoreKnownUnsentReceipt(
                                     attemptedReceipt,
@@ -4138,7 +4449,7 @@ class ChatViewModel(
                                     removeUnconfirmedBubble(msgToPersist.id)
                                     _uiState.update {
                                         it.copy(
-                                            errorMessage = "Attachment unavailable: ${attachment.name}",
+                                            errorMessage = result.message,
                                             isAgentTyping = mainTurnBusy,
                                         )
                                     }
@@ -4146,7 +4457,7 @@ class ChatViewModel(
                             } else {
                                 failOutgoingBeforeSubmit(
                                     msgToPersist.id,
-                                    "Attachment unavailable: ${attachment.name}",
+                                    result.message,
                                     dispatchGeneration,
                                 )
                             }
@@ -4189,9 +4500,55 @@ class ChatViewModel(
                     return@launch
                 }
 
-                for ((attachment, encodedFile) in preparedAttachments) {
+                for (prepared in preparedAttachments) {
+                    val attachment = prepared.attachment
                     try {
-                        val b64 = encodedFile.readText(Charsets.US_ASCII)
+                        val staged = prepared.staged
+                        if (staged != null && attachment.isImage) {
+                            if (authorityImages) {
+                                imageRefs += requireImageRef(staged.path, staged.mimeType)
+                                continue
+                            }
+                            val deferred =
+                                enqueueOwned {
+                                    wsClient.requestTyped(
+                                        RpcMethods.IMAGE_ATTACH,
+                                        ImageAttachParams(sessionId = owner.agentSessionId, path = staged.path),
+                                    )
+                                } ?: return@launch
+                            val response = deferred.await()
+                            val result = if (response is JsonElement) response.toAny() else response
+
+                            @Suppress("UNCHECKED_CAST")
+                            val ok = (result as? Map<String, Any?>)?.get("attached") as? Boolean
+                            if (ok != true) error("Image attachment was not accepted")
+                            continue
+                        }
+                        if (staged != null) {
+                            val deferred =
+                                enqueueOwned {
+                                    wsClient.requestTyped(
+                                        RpcMethods.FILE_ATTACH,
+                                        FileAttachParams(
+                                            sessionId = owner.agentSessionId,
+                                            path = staged.path,
+                                            name = attachment.name,
+                                        ),
+                                    )
+                                } ?: return@launch
+                            val response = deferred.await()
+                            val result = if (response is JsonElement) response.toAny() else response
+
+                            @Suppress("UNCHECKED_CAST")
+                            val reply = result as? Map<String, Any?>
+                            val refText = reply?.get("ref_text") as? String
+                            if (refText.isNullOrBlank()) error("File attachment was not accepted")
+                            fileRefs.add(refText)
+                            // Inside the session workspace the gateway references the staged file in place.
+                            if (reply["uploaded"] == false) staged.cleanupPath?.let(keptStagingPaths::add)
+                            continue
+                        }
+                        val b64 = requireNotNull(prepared.encodedFile).readText(Charsets.US_ASCII)
                         if (attachment.isImage) {
                             val deferred =
                                 enqueueOwned {
@@ -4208,9 +4565,11 @@ class ChatViewModel(
                             val response = deferred.await()
                             val result = if (response is JsonElement) response.toAny() else response
 
-                            @Suppress("UNCHECKED_CAST")
-                            val ok = (result as? Map<String, Any?>)?.get("attached") as? Boolean
-                            if (ok != true) error("Image attachment was not accepted")
+                            val reply = result as? Map<*, *> ?: error("Invalid image attachment response")
+                            if (reply["attached"] != true) error("Image attachment was not accepted")
+                            if (authorityImages) {
+                                imageRefs += requireImageRef(reply["path"] as? String, reply["mime"] as? String)
+                            }
                         } else {
                             val deferred =
                                 enqueueOwned {
@@ -4297,23 +4656,50 @@ class ChatViewModel(
                     if (!queued) prepareTurnCorrelation(owner.storageSessionId)
                     val sent =
                         enqueueOwned {
-                            wsClient.sendMessage(
-                                owner.agentSessionId,
-                                fullText,
-                                onSent = { id ->
-                                    submitted = true
-                                    trackOutgoingRequest(
-                                        id,
+                            if (hasImages && authorityImages != wsClient.sessionAuthority) {
+                                // Don't submit a text-only turn if the socket changed routes after staging.
+                                failOutgoingBeforeSubmit(
+                                    msgToPersist.id,
+                                    getApplication<Application>().getString(R.string.chat_pending_rejected),
+                                    dispatchGeneration,
+                                )
+                                return@enqueueOwned false
+                            }
+                            val onSent: (String) -> Unit = { id ->
+                                submitted = true
+                                trackOutgoingRequest(
+                                    id,
+                                    msgToPersist.id,
+                                    WsMethods.PROMPT_SUBMIT,
+                                    dispatchGeneration,
+                                    owner.storageSessionId,
+                                )
+                            }
+                            if (imageRefs.isEmpty()) {
+                                if (wsClient.sessionAuthority) {
+                                    wsClient.sendMessage(
+                                        owner.agentSessionId,
+                                        fullText,
+                                        onSent,
+                                        queued,
                                         msgToPersist.id,
-                                        WsMethods.PROMPT_SUBMIT,
-                                        dispatchGeneration,
-                                        owner.storageSessionId,
                                     )
-                                },
-                                queued = queued,
-                            )
+                                } else {
+                                    wsClient.sendMessage(owner.agentSessionId, fullText, onSent, queued)
+                                }
+                            } else {
+                                wsClient.sendMessageWithImages(
+                                    owner.agentSessionId,
+                                    fullText,
+                                    imageRefs,
+                                    onSent,
+                                    queued,
+                                    msgToPersist.id,
+                                )
+                            }
+                            true
                         }
-                    if (sent == null) return@launch
+                    if (sent != true) return@launch
                 }
                 if (onSubmitted != null) {
                     withCurrentSendOwner(owner) {
@@ -4345,7 +4731,13 @@ class ChatViewModel(
                     }
                 }
             } finally {
-                preparedAttachments.forEach { it.encodedFile.delete() }
+                preparedAttachments.forEach { prepared ->
+                    prepared.encodedFile?.delete()
+                    prepared.staged
+                        ?.cleanupPath
+                        ?.takeUnless { it in keptStagingPaths }
+                        ?.let(::discardStagedAttachment)
+                }
             }
         }
     }
@@ -4375,7 +4767,18 @@ class ChatViewModel(
         }
     }
 
-    /** Snapshot one URI to private cache while enforcing the outbound frame limit. */
+    private fun requireImageRef(
+        path: String?,
+        mime: String?,
+    ): PromptImageRef {
+        require(!path.isNullOrBlank() && !mime.isNullOrBlank()) { "Gateway returned no image path or MIME type" }
+        return PromptImageRef(path, mime)
+    }
+
+    /**
+     * Snapshot one URI for the inline frame, or stage it on the gateway over HTTP when it is
+     * larger than a frame can carry. The gateway alone decides how large is too large.
+     */
     private suspend fun prepareAttachment(attachment: Attachment): PrepareAttachmentResult {
         var encodedFile: File? = null
         var photo: PreparedPhoto? = null
@@ -4384,66 +4787,101 @@ class ChatViewModel(
             val uri = Uri.parse(attachment.uri)
             if (!attachment.sendOriginal && attachment.canOptimizePhoto()) {
                 photo =
-                    preparePhotoUpload(attachment, context.cacheDir) { context.contentResolver.openInputStream(uri) }
-                        ?: return PrepareAttachmentResult.Unreadable
+                    try {
+                        preparePhotoUpload(attachment, context.cacheDir) {
+                            context.contentResolver.openInputStream(uri)
+                        }
+                            ?: return unreadableAttachment(attachment)
+                    } catch (_: PhotoSourceTooLarge) {
+                        // Too large to optimize on the phone: send the original and let the gateway decide.
+                        null
+                    }
             }
             kotlinx.coroutines.currentCoroutineContext().ensureActive()
+            val prepared = photo?.attachment ?: attachment
+            val open: () -> java.io.InputStream? = {
+                photo?.file?.inputStream() ?: context.contentResolver.openInputStream(uri)
+            }
             encodedFile = File.createTempFile("chat-attachment-", ".b64", context.cacheDir)
-            val inputStream = photo?.file?.inputStream() ?: context.contentResolver.openInputStream(uri)
             val result =
-                inputStream?.use { input ->
+                open()?.use { input ->
                     encodedFile.outputStream().buffered().use { output ->
                         encodeAttachmentBase64(input, output)
                     }
-                } ?: return PrepareAttachmentResult.Unreadable.also { encodedFile.delete() }
+                } ?: return unreadableAttachment(attachment).also { encodedFile.delete() }
 
             when (result) {
                 AttachmentSizeResult.WITHIN_LIMIT -> {
-                    PrepareAttachmentResult.Success(PreparedAttachment(photo?.attachment ?: attachment, encodedFile))
+                    PrepareAttachmentResult.Success(PreparedAttachment(prepared, encodedFile))
                 }
 
                 AttachmentSizeResult.TOO_LARGE -> {
-                    PrepareAttachmentResult.TooLarge.also { encodedFile.delete() }
+                    encodedFile.delete()
+                    stageOnGateway(prepared, open)
                 }
             }
         } catch (e: Exception) {
             encodedFile?.delete()
             if (e is kotlinx.coroutines.CancellationException) throw e
-            if (e is PhotoSourceTooLarge) return PrepareAttachmentResult.TooLarge
             Log.e(TAG, "Failed to prepare attachment: ${e.message}", e)
-            PrepareAttachmentResult.Unreadable
+            unreadableAttachment(attachment)
         } finally {
             photo?.file?.delete()
         }
     }
 
+    private suspend fun stageOnGateway(
+        attachment: Attachment,
+        open: () -> java.io.InputStream?,
+    ): PrepareAttachmentResult =
+        when (val staged = attachmentStager.stage(attachment, open)) {
+            is GatewayStageResult.Staged -> {
+                PrepareAttachmentResult.Success(PreparedAttachment(attachment, null, staged.staged))
+            }
+
+            is GatewayStageResult.TooLarge -> {
+                PrepareAttachmentResult.TooLarge("Attachment too large: ${attachment.name} (${staged.detail})")
+            }
+
+            // An older gateway without the upload routes: only the inline frame remains.
+            GatewayStageResult.Unsupported -> {
+                PrepareAttachmentResult.TooLarge("Attachment too large: ${attachment.name} (maximum 10 MB)")
+            }
+
+            is GatewayStageResult.Failed -> {
+                PrepareAttachmentResult.Unreadable("Upload failed: ${attachment.name} (${staged.message})")
+            }
+        }
+
+    private fun unreadableAttachment(attachment: Attachment) =
+        PrepareAttachmentResult.Unreadable("Attachment unavailable: ${attachment.name}")
+
+    private fun discardStagedAttachment(path: String) {
+        // The send may already be cancelled; cleanup is best-effort and must not inherit that.
+        viewModelScope.launch(ioDispatcher + NonCancellable) { attachmentStager.discard(path) }
+    }
+
     private fun rejectOversizedAttachment(
         attachment: Attachment,
+        message: String,
         attachments: List<Attachment>,
-        message: ChatMessage,
+        chatMessage: ChatMessage,
         wasStreaming: Boolean,
         generation: Long,
     ) {
         Log.w(TAG, "Rejecting oversized attachment: ${attachment.name}")
         if (generation != sessionGeneration) return
-        removePendingSend(message.id)
+        removePendingSend(chatMessage.id)
         _uiState.update { state ->
             state.copy(
-                messages = state.messages.filterNot { it.id == message.id },
+                messages = state.messages.filterNot { it.id == chatMessage.id },
                 pendingAttachments = attachments + state.pendingAttachments,
-                composerTextToRestore = message.content,
-                errorMessage = attachmentTooLargeMessage(attachment),
+                composerTextToRestore = chatMessage.content,
+                errorMessage = message,
                 isAgentTyping = wasStreaming,
             )
         }
     }
-
-    private fun attachmentTooLargeMessage(attachment: Attachment): String =
-        if (!attachment.sendOriginal && attachment.canOptimizePhoto()) {
-            "Attachment too large: ${attachment.name} (photo source maximum 50 MB; upload maximum 10 MB)"
-        } else {
-            "Attachment too large: ${attachment.name} (maximum 10 MB)"
-        }
 
     // ── Attachment management ─────────────────────────────────────────────
 
@@ -4469,10 +4907,12 @@ class ChatViewModel(
     /** Clipboard reads are asynchronous: bind them to this exact session generation and server. */
     internal fun captureAttachmentTarget(): ChatAttachmentTarget? {
         val state = _uiState.value
-        val sessionId = state.currentSessionId ?: return null
+        // A draft has no session id yet. Its own generation still stops a late image from landing in another chat.
+        val sessionId = state.currentSessionId
+        if (sessionId == null && !draftSession) return null
         // Connection status is combined into public uiState, not written to _uiState.
         if (wsClient.connectionStatus.value != ConnectionStatus.CONNECTED ||
-            !state.isSessionReady || _timelineState.value.isHistorical
+            !(state.isSessionReady || draftSession) || _timelineState.value.isHistorical
         ) {
             return null
         }
@@ -5110,6 +5550,17 @@ class ChatViewModel(
         )
     }
 
+    /**
+     * Host status (compression result, refresh notices) is a compact SYSTEM row, not assistant prose.
+     * It must carry no displayKind: FullBleedChatList routes any SYSTEM row with a kind to TimelineMarkerChip,
+     * which draws nothing for kinds it does not know, so the notice would be invisible.
+     */
+    private fun addLocalSystemNotice(text: String) {
+        appendLocalTranscriptEvent(
+            ChatMessage(role = MessageRole.SYSTEM, content = text),
+        )
+    }
+
     private fun handleUndoCommand(count: String) {
         if (runtimeSessionId == null) {
             addAssistantMessage("No active session to undo.")
@@ -5270,30 +5721,65 @@ class ChatViewModel(
             }
         if (!isCurrentSessionRequest(sessionId, generation)) return
         if (response == null ||
-            (response.status != null && response.status !in setOf("ok", "compressed")) ||
+            (response.status != null && response.status !in setOf("ok", "compressed", "preview", "noop")) ||
             (
                 response.status == null && response.messages == null && response.summary == null &&
-                    response.message == null && response.compressed == null
+                    response.message == null && response.compressed == null && response.target_session_id == null
             )
         ) {
             throw IllegalStateException("Unrecognized session.compress response; history was not reconciled")
         }
-        val incompleteFallback = response.messages != null && latestPaging && response.messages.any { it.id == null }
-        if (response.messages != null && !incompleteFallback) {
+        if (response.status == "preview" || response.status == "noop") {
+            val feedback =
+                response.lines?.joinToString("\n")?.takeIf { it.isNotBlank() }
+                    ?: listOfNotNull(
+                        response.summary?.headline?.takeIf { it.isNotBlank() },
+                        response.summary?.token_line?.takeIf { it.isNotBlank() },
+                        response.summary?.note?.takeIf { it.isNotBlank() },
+                    ).takeIf { it.isNotEmpty() }?.joinToString("\n")
+                    ?: response.message ?: "No changes from compression."
+            addLocalSystemNotice(feedback)
+            return
+        }
+        // The target is a physical transcript tip; resume resolves its logical owner.
+        val resumed =
+            response.target_session_id?.let { target ->
+                wsClient.call(
+                    RpcMethods.SESSION_RESUME,
+                    SessionResumeParams(sessionId = target, source = DESKTOP_SESSION_SOURCE),
+                )
+            }
+        if (!isCurrentSessionRequest(sessionId, generation)) return
+        if (resumed != null) {
+            val runtimeId =
+                resumed.sessionId?.takeIf { it.isNotBlank() }
+                    ?: throw IllegalStateException("Compression committed, but session resume returned no session id")
+            runtimeSessionId = runtimeId
+            connectionOperationDelegate.bindSession(runtimeId)
+            ActiveSessionHolder.set(runtimeId, sessionId)
+        }
+        val messages = resumed?.messages ?: response.messages
+        val incompleteFallback = messages != null && latestPaging && messages.any { it.id == null }
+        if (messages != null && !incompleteFallback) {
             val replacement =
                 withContext(historyDispatcher) {
                     mapServerMessages(
                         sessionId = sessionId,
-                        messages = response.messages,
+                        messages = messages,
                         offset = 0,
                         latestPaging = latestPaging,
                         liveMessages = emptyList(),
-                        activeReplyTarget = ReplyNotificationTracker.getActiveTarget(getApplication()),
+                        activeReplyTarget =
+                            ReplyNotificationTracker.getTarget(
+                                getApplication(),
+                                replyNotificationScopeId(),
+                                sessionId,
+                            ),
                         mediaUrl = ::gatewayMediaUrl,
                     )
                 }
             if (!applyCompressedHistory(sessionId, generation, replacement)) return
-        } else if (incompleteFallback) {
+        } else if (incompleteFallback || resumed != null) {
             // An id-less latest-page response needs the REST protocol's paging negotiation.
             // loadSessionMessages starts a child job; joining it is essential before feedback.
             hydratedGeneration = -1L
@@ -5308,19 +5794,23 @@ class ChatViewModel(
                 summary?.token_line?.takeIf { it.isNotBlank() },
                 summary?.note?.takeIf { it.isNotBlank() },
             ).takeIf { it.isNotEmpty() }?.joinToString("\n") ?: response.message ?: "Context compressed."
-        addAssistantMessage(
+        addLocalSystemNotice(
             if (incompleteFallback) "$feedback\nHistory refresh incomplete; cached history retained." else feedback,
         )
         if (!isCurrentSessionRequest(sessionId, generation)) return
         fetchContextUsage()
         loadSessions()
         if (!isCurrentSessionRequest(sessionId, generation)) return
-        response.info?.let { infoElement ->
+        (resumed?.info ?: response.info)?.let { infoElement ->
             val infoMap =
                 (infoElement.toAny() as? Map<*, *>)
                     ?.entries
                     ?.mapNotNull { (k, v) -> (k as? String)?.let { it to v } }
                     ?.toMap()
+                    // #1844: the compress reply's info is snapshotted inside the gateway's
+                    // manual-compress turn (running=true), and the running=false edge arrives
+                    // before the reply. Its run state is stale; only a fresh resume is current.
+                    ?.let { if (resumed == null) it - "running" else it }
             handleSessionInfo(infoMap)
         }
         if (isCurrentSessionRequest(sessionId, generation)) sessionHasServerPresence = true
@@ -5372,13 +5862,23 @@ class ChatViewModel(
      */
     internal fun stageSharedContent(share: IncomingShare) {
         val state = _uiState.value
-        if (!state.hasConversation && state.isSessionReady && !_timelineState.value.isHistorical) {
+        if (!state.hasConversation &&
+            (state.isSessionReady || draftSession) &&
+            !_timelineState.value.isHistorical
+        ) {
             applySharedContent(share)
             return
         }
         val carried = share.copy(attachments = state.pendingAttachments + share.attachments)
         stagedShare = stagedShare?.plus(carried) ?: carried
         createNewSession(setLoading = false)
+        // The new chat is a draft, so no session.create was sent. Apply the share now.
+        if (draftSession) {
+            stagedShare?.let { staged ->
+                stagedShare = null
+                applySharedContent(staged)
+            }
+        }
     }
 
     private fun applySharedContent(share: IncomingShare) {
@@ -5400,6 +5900,8 @@ class ChatViewModel(
     // ── Session management ───────────────────────────────────────────────
 
     fun interruptSession() {
+        // The user's own Stop wins over a pending continuation.
+        if (replyPaused) endReplyPause(continued = false, drain = false)
         val sessionId = runtimeSessionId ?: return
         _uiState.value.currentSessionId?.let { storageId ->
             sendStore.park(sendScope(), storageId)
@@ -5653,18 +6155,123 @@ class ChatViewModel(
         val state = _uiState.value
         if (state.hasConversation || sessionHasServerPresence) return
         if (state.stagedProject?.id == project?.id) return
+        if (draftSession) {
+            // A draft has no session yet. Only remember the project. Its cwd is sent in session.create.
+            _uiState.update { it.copy(stagedProject = project?.takeIf { p -> p.launchCwd != null }) }
+            return
+        }
         createNewSession(setLoading = false, project = project)
     }
 
+    /**
+     * Opens a new chat. By default it is a draft and no `session.create` is sent;
+     * [mintDraftSession] creates the session when the first action needs it.
+     * With [mintNow] = true the session is created at once. Use it when the caller waits for the
+     * `session.create` reply.
+     */
     fun createNewSession(
         setLoading: Boolean = true,
         project: ProjectInfo? = null,
+        mintNow: Boolean = false,
     ) {
         // A fresh create has no persisted row until the first prompt.
         sessionHasServerPresence = false
-        val generation = resetSessionState(sessionId = null, title = "", isLoading = setLoading)
+        // Do not keep the flag of the previous session. The reply to this create sets it.
+        createdSessionPersisted = false
+        val generation = resetSessionState(sessionId = null, title = "", isLoading = setLoading && mintNow)
         val cwd = project?.launchCwd
         _uiState.update { it.copy(stagedProject = project.takeIf { cwd != null }) }
+        if (!mintNow) {
+            draftSession = true
+            _uiState.update { it.copy(isDraftSession = true) }
+            loadDraftDefaultModel(generation)
+            return
+        }
+        sendSessionCreate(generation, cwd, setLoading)
+    }
+
+    /** Shows the profile's configured model on a draft pill until the first send (card #637). */
+    private fun loadDraftDefaultModel(generation: Long) {
+        val profile = AuthManager.activeProfileId.value
+        viewModelScope.launch {
+            val info =
+                withContext(ioDispatcher) {
+                    runCatching {
+                        when (val result = safeApiRead { ApiClient.hermesApi.getModelInfo(profile) }) {
+                            is NetworkResult.Success -> result.data
+                            is NetworkResult.Failure -> null
+                        }
+                    }.getOrNull()
+                }
+            val label = draftDefaultModelLabel(info) ?: return@launch
+            if (generation != sessionGeneration || !draftSession || draftModelPick != null) return@launch
+            _uiState.update { if (it.currentSessionModel == null) it.copy(currentSessionModel = label) else it }
+        }
+    }
+
+    /**
+     * Sends `session.create` for the draft. It does nothing when the chat is not a draft.
+     * It is `internal` so tests can simulate the user's first action.
+     */
+    @androidx.annotation.VisibleForTesting
+    internal fun mintDraftSession() {
+        if (!draftSession) return
+        draftSession = false
+        val settings = DraftSettings(draftModelPick, draftReasoning, draftFast)
+        mintInFlight = settings
+        draftModelPick = null
+        draftReasoning = null
+        draftFast = null
+        _uiState.update { it.copy(isDraftSession = false) }
+        sendSessionCreate(
+            sessionGeneration,
+            _uiState.value.stagedProject?.launchCwd,
+            setLoading = false,
+            modelPick = settings.modelPick,
+            reasoning = settings.reasoning,
+            // Send fast mode only when it is on. Off is the same as leaving the field out.
+            fast = settings.fast?.takeIf { it },
+        )
+    }
+
+    /**
+     * Tells whether a command needs a server session. These commands do not: local ones (new
+     * chat, /update, history, queue management, interrupt without a turn) and ones the app
+     * refuses itself (blocklist, profile lock). They must not create the draft's session.
+     */
+    private fun slashNeedsSession(command: String): Boolean {
+        if (!ProfileLock.allowsSlashCommand(command) || CommandBlocklist.contains(command)) return false
+        return when (slashDispatcher.dispatch(command)) {
+            SlashResult.NewSession,
+            SlashResult.Update,
+            SlashResult.OpenHistory,
+            SlashResult.Interrupt,
+            SlashResult.Stop,
+            is SlashResult.QueueManage,
+            -> false
+
+            else -> true
+        }
+    }
+
+    /** Runs [action] now. In a draft it runs after the session is created. */
+    private fun runWithSession(action: () -> Unit) {
+        if (!draftSession) {
+            action()
+            return
+        }
+        afterDraftMintActions += action
+        mintDraftSession()
+    }
+
+    private fun sendSessionCreate(
+        generation: Long,
+        cwd: String?,
+        setLoading: Boolean,
+        modelPick: DraftModelPick? = null,
+        reasoning: String? = null,
+        fast: Boolean? = null,
+    ) {
         viewModelScope.launch(ioDispatcher) {
             wsClient.send(
                 RpcMethods.SESSION_CREATE,
@@ -5672,6 +6279,10 @@ class ChatViewModel(
                     source = DESKTOP_SESSION_SOURCE,
                     cwd = cwd,
                     cwdExplicit = if (cwd != null) true else null,
+                    model = modelPick?.model,
+                    provider = modelPick?.provider,
+                    reasoningEffort = reasoning,
+                    fast = fast,
                 ),
                 onSent = { id -> trackSessionRequest(id, WsMethods.SESSION_CREATE, generation) },
             )
@@ -5805,6 +6416,7 @@ class ChatViewModel(
 
     // ── In-session model picker (issue #589) ─────────────────────────────
 
+    // In a draft the picker does not create a session. The pick is only staged (see sendSlashModel).
     fun openModelPicker() = modelSwitchDelegate.openModelPicker()
 
     fun refreshModelOptions() = modelSwitchDelegate.refreshModelOptions()
@@ -5819,17 +6431,94 @@ class ChatViewModel(
     fun sendSlashModel(
         provider: String,
         model: String,
-    ) = modelSwitchDelegate.sendSlashModel(provider, model)
+    ) {
+        if (!draftSession) {
+            modelSwitchDelegate.sendSlashModel(provider, model)
+            return
+        }
+        // Draft: there is no session yet, so session.create sets the model (model and provider)
+        // instead of a separate switch. A pick alone never creates an empty session.
+        val labelBeforePick = draftModelPick?.labelBeforePick ?: _uiState.value.currentSessionModel
+        draftModelPick = DraftModelPick(provider, model, labelBeforePick)
+        _uiState.update {
+            it.copy(
+                showModelPicker = false,
+                modelPickerLoading = false,
+                currentSessionModel = "$provider/$model",
+            )
+        }
+        dropUnsupportedDraftSettings()
+    }
 
-    fun resetSessionModel() = modelSwitchDelegate.resetSessionModel()
+    /**
+     * Forgets a staged reasoning level or fast mode that the model shown in the draft does not
+     * support. When the capabilities of that model are not known, the staged values stay.
+     */
+    private fun dropUnsupportedDraftSettings() {
+        modelSwitchDelegate.syncCurrentModelCapabilities()
+        val caps = _uiState.value.currentModelCapabilities ?: return
+        if (caps.fast != true && draftFast != null) {
+            draftFast = null
+            _uiState.update { it.copy(fastMode = false) }
+        }
+        val level = draftReasoning
+        if (level != null &&
+            (caps.reasoningSupport == false || (level == "none" && caps.can_disable_reasoning == false))
+        ) {
+            draftReasoning = null
+            _uiState.update { it.copy(reasoningLevel = null, reasoningWireLevel = null) }
+        }
+    }
+
+    fun resetSessionModel() {
+        if (!draftSession) {
+            modelSwitchDelegate.resetSessionModel()
+            return
+        }
+        // Draft: there is no session to reset. Forget the staged pick and show the model the
+        // draft had before it. No request is sent.
+        val pick = draftModelPick ?: return
+        draftModelPick = null
+        _uiState.update { it.copy(currentSessionModel = pick.labelBeforePick) }
+        dropUnsupportedDraftSettings()
+    }
 
     fun dismissModelSwitchConfirm() = modelSwitchDelegate.dismissModelSwitchConfirm()
 
     fun confirmModelSwitchExpensive() = modelSwitchDelegate.confirmModelSwitchExpensive()
 
-    fun setReasoningLevel(level: String?) = modelSwitchDelegate.setReasoningLevel(level)
+    // In a draft, reasoning and fast mode are only staged and sent in session.create,
+    // like the model. Picking them never creates an empty session.
+    fun setReasoningLevel(level: String?) {
+        if (!draftSession) {
+            modelSwitchDelegate.setReasoningLevel(level)
+            return
+        }
+        if (level == null) return
+        val caps = _uiState.value.currentModelCapabilities
+        // Apply the same capability checks as for an existing session.
+        if (caps?.reasoningSupport == false) return
+        if (level == "none" && caps?.can_disable_reasoning == false) return
+        draftReasoning = level
+        _uiState.update { it.copy(reasoningLevel = level, reasoningWireLevel = null) }
+    }
 
-    fun toggleFastMode() = modelSwitchDelegate.toggleFastMode()
+    fun toggleFastMode() {
+        if (!draftSession) {
+            modelSwitchDelegate.toggleFastMode()
+            return
+        }
+        val state = _uiState.value
+        // Like an existing session: only models that support fast mode can use it.
+        if (state.currentModelCapabilities?.fast != true) return
+        val target = !state.fastMode
+        draftFast = target
+        _uiState.update { it.copy(fastMode = target) }
+    }
+
+    fun setDaybreak(on: Boolean) = modelSwitchDelegate.setDaybreak(on)
+
+    fun syncDaybreak() = modelSwitchDelegate.syncDaybreak()
 
     fun getModelCapabilities(
         providerSlug: String,
@@ -6016,7 +6705,12 @@ class ChatViewModel(
                                         liveMessages = _uiState.value.messages,
                                         isPagingOlder = true,
                                         stableRowIds = true,
-                                        activeReplyTarget = ReplyNotificationTracker.getActiveTarget(getApplication()),
+                                        activeReplyTarget =
+                                            ReplyNotificationTracker.getTarget(
+                                                getApplication(),
+                                                replyNotificationScopeId(),
+                                                sessionId,
+                                            ),
                                         mediaUrl = ::gatewayMediaUrl,
                                     )
                                 }
@@ -6274,7 +6968,7 @@ class ChatViewModel(
                                     if (prepend) {
                                         emptySet()
                                     } else {
-                                        supersededUserRowIds(page, snapshot.messages, pageIsNewest, pageIsComplete)
+                                        reissuedRowIds(page, snapshot.messages, pageIsNewest, pageIsComplete)
                                     },
                             ).filterNot { it.id in receiptCandidateIds && it.canonicalRestId == null }
                         }
@@ -6435,7 +7129,12 @@ class ChatViewModel(
                                         serverOffset,
                                         useLatest,
                                         current,
-                                        activeReplyTarget = ReplyNotificationTracker.getActiveTarget(getApplication()),
+                                        activeReplyTarget =
+                                            ReplyNotificationTracker.getTarget(
+                                                getApplication(),
+                                                replyNotificationScopeId(),
+                                                sessionId,
+                                            ),
                                         mediaUrl = ::gatewayMediaUrl,
                                     )
                                 } ?: return@launch
@@ -6506,10 +7205,12 @@ class ChatViewModel(
         val scopedPending =
             sendStore.all().filter { it.scope == scope && it.sessionId == sessionId }
         val pageRowIds = page.mapNotNull { it.serverRowId }.toSet()
-        // Canonical rows can prove restored receipts by exact row identity.
+        val pageSubmissionIds = page.mapNotNull { it.submissionId }.toSet()
+        // Canonical rows can prove restored receipts by exact row or submission identity.
         (
             pendingSendIdsConfirmedByDurableAliases(aliases + page, scopedPending) +
-                pendingSendIdsConfirmedByRowIds(pageRowIds, scopedPending)
+                pendingSendIdsConfirmedByRowIds(pageRowIds, scopedPending) +
+                pendingSendIdsConfirmedBySubmissionIds(pageSubmissionIds, scopedPending)
         ).forEach(::removePendingSend)
         publishPendingSends()
         drainPendingQueue()
@@ -6589,9 +7290,9 @@ class ChatViewModel(
      * message now survives tool calls, so interrupts are the only path that
      * would otherwise drop the partial text.)
      */
-    private fun sealStreamingMessageIfAny() {
-        val streaming = _streamingState.value.streamingMessage ?: return
-        if (streaming.content.isBlank() && streaming.reasoningText.isBlank()) return
+    private fun sealStreamingMessageIfAny(): ChatMessage? {
+        val streaming = _streamingState.value.streamingMessage ?: return null
+        if (streaming.content.isBlank() && streaming.reasoningText.isBlank()) return null
         val finalized =
             streaming
                 .copy(
@@ -6605,6 +7306,80 @@ class ChatViewModel(
                 repo.persistMessage(finalized, sid)
             }
         }
+        return finalized
+    }
+
+    /**
+     * A clarify or approval wait keeps the gateway `running` while the agent
+     * waits for the user. The run-state reconciliation must not re-arm typing
+     * under the prompt card. `_session_info` does not carry `pending_approval`,
+     * so the open approval card in the current turn is the live-path signal.
+     */
+    private fun isAwaitingUserInput(payload: Map<*, *>): Boolean {
+        if (payload["pending_clarify"] != null || payload["pending_approval"] != null) return true
+        val state = _uiState.value
+        if (state.clarifyRequest != null) return true
+        val turnStart = state.messages.indexOfLast { it.isUserTurnBoundary() } + 1
+        return state.messages.drop(turnStart).any { it.approvalInfo != null }
+    }
+
+    /**
+     * The gateway's live `session.info.running` is authoritative. A reconnect can
+     * miss `message.complete`; without this reconciliation the transcript keeps
+     * the old typing tail forever even though the server has already finished.
+     *
+     * `running=true` re-arms the live tail after a mid-turn resume. `running=false`
+     * drains any buffered tail into the transcript and retires the streaming state.
+     */
+    private fun reconcileServerRunState(running: Boolean) {
+        if (running) {
+            if (_streamingState.value.streamingMessage == null) {
+                _uiState.update { state ->
+                    if (state.isAgentTyping || state.clarifyRequest != null) {
+                        state
+                    } else {
+                        state.copy(isAgentTyping = true)
+                    }
+                }
+            }
+            return
+        }
+
+        val state = _uiState.value
+        val streaming = _streamingState.value
+        val hasLiveTail =
+            state.isAgentTyping ||
+                streaming.streamingMessage != null ||
+                streaming.isThinking ||
+                streaming.isReasoning
+        if (!hasLiveTail) return
+
+        streamingController.flushPendingTransition()
+        val live = _streamingState.value.streamingMessage
+        var fallback: ChatMessage? = null
+        if (live != null && live.content.isNotBlank()) {
+            val latest = _uiState.value
+            val turnStart = latest.messages.indexOfLast { it.isUserTurnBoundary() } + 1
+            val matching =
+                latest.messages.drop(turnStart).lastOrNull { existing ->
+                    val liveText = live.content.trim()
+                    existing.role == MessageRole.ASSISTANT &&
+                        (existing.id == live.id || existing.content.trim().startsWith(liveText))
+                }
+            fallback = matching ?: sealStreamingMessageIfAny()
+        }
+
+        // Keep the sealed row as the base for a late authoritative completion.
+        // Otherwise `message.complete` would mint a second row for the same answer.
+        _streamingState.update { StreamingState(interruptedMessage = fallback) }
+        streamingController.resetStreaming()
+        _uiState.update {
+            it.copy(
+                isAgentTyping = false,
+                isThinking = false,
+                thinkingText = "",
+            )
+        }
     }
 
     private fun resetSessionState(
@@ -6613,6 +7388,9 @@ class ChatViewModel(
         isLoading: Boolean,
     ): Long {
         val generation = ++sessionGeneration
+        replyPauseJob?.cancel()
+        replyPauseJob = null
+        replyPaused = false
         val composerScope = runCatching { AuthManager.currentDataScope() }.getOrNull()
         // A slow drain belongs to the old session and must not block the resumed queue.
         queueDrainJob?.cancel()
@@ -6628,6 +7406,7 @@ class ChatViewModel(
         contextDetailJob?.cancel()
         contextDetailJob = null
         contextDetailOwner = null
+        cancelAccountUsageRefresh()
         lastConfirmedSessionModel = null
         modelSwitchDelegate.reset()
         resumedGeneration = -1L
@@ -6636,6 +7415,13 @@ class ChatViewModel(
         catalogCwd = null
         pendingInitialPrompt = null
         pendingNewConversationSend = null
+        // A reset always ends the draft. createNewSession opens a new draft when it needs one.
+        draftSession = false
+        afterDraftMintActions.clear()
+        draftModelPick = null
+        draftReasoning = null
+        draftFast = null
+        mintInFlight = null
         ActiveSessionHolder.clear()
         cacheJob?.cancel()
         hydrationJob?.cancel()
@@ -6657,6 +7443,7 @@ class ChatViewModel(
             it.copy(
                 messages = emptyList(),
                 isSessionReady = false,
+                isDraftSession = false,
                 currentSessionId = sessionId,
                 composerScope = composerScope,
                 composerSessionId = sessionId,
@@ -6699,6 +7486,7 @@ class ChatViewModel(
                 contextDetailError = null,
                 compressionCount = null,
                 sessionUsage = null,
+                accountUsage = null,
                 // #1433: compaction state belongs to the session being left.
                 isCompressing = false,
                 compressionStatus = null,
@@ -6847,7 +7635,8 @@ class ChatViewModel(
         // createNewSession() clears messages immediately — queue the notice
         // until its result lands so the user actually sees it.
         pendingGoneSessionNotice = true
-        createNewSession(setLoading = false)
+        // The gone-session notice is shown from the session.create reply, so create the session now.
+        createNewSession(setLoading = false, mintNow = true)
     }
 
     /**
@@ -7030,7 +7819,12 @@ class ChatViewModel(
                                         useLatest,
                                         current,
                                         isPagingOlder = true,
-                                        activeReplyTarget = ReplyNotificationTracker.getActiveTarget(getApplication()),
+                                        activeReplyTarget =
+                                            ReplyNotificationTracker.getTarget(
+                                                getApplication(),
+                                                replyNotificationScopeId(),
+                                                sessionId,
+                                            ),
                                         mediaUrl = ::gatewayMediaUrl,
                                     )
                                 } ?: return@launch
@@ -7155,7 +7949,12 @@ class ChatViewModel(
                                     current,
                                     // Sync fetches recent replies, so confirm live completion identities.
                                     isPagingOlder = false,
-                                    activeReplyTarget = ReplyNotificationTracker.getActiveTarget(getApplication()),
+                                    activeReplyTarget =
+                                        ReplyNotificationTracker.getTarget(
+                                            getApplication(),
+                                            replyNotificationScopeId(),
+                                            sessionId,
+                                        ),
                                     mediaUrl = ::gatewayMediaUrl,
                                 )
                             } ?: return@launch
@@ -7256,6 +8055,177 @@ class ChatViewModel(
         if (currentModel.equals(rpcModel, ignoreCase = true)) return true
         return currentModel.contains('/') &&
             currentModel.substringAfter('/').equals(rpcModel, ignoreCase = true)
+    }
+
+    private data class AccountUsageDetail(
+        val costUsd: Double?,
+        val costStatus: String?,
+        val provider: String?,
+    )
+
+    private suspend fun fetchAccountUsage(runtimeId: String): AccountUsageResponse? {
+        if (wsClient.sessionAuthority) {
+            try {
+                return wsClient.call(
+                    RpcMethods.SESSION_ACCOUNT_USAGE,
+                    SessionIdParams(runtimeId),
+                    suppressErrorEvent = true,
+                )
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: HermesWsClient.HermesRpcException) {
+                if (e.code != -32601) {
+                    Log.d(TAG, "account usage: session.account_usage failed (code=${e.code})")
+                    return null
+                }
+                Log.d(TAG, "account usage: session.account_usage unsupported (-32601), falling back to slash.exec")
+            } catch (e: Exception) {
+                Log.d(TAG, "account usage: session.account_usage failed: ${e.message}")
+                return null
+            }
+        }
+        return try {
+            val result =
+                wsClient.call(
+                    RpcMethods.SLASH_EXEC,
+                    SlashExecParams(sessionId = runtimeId, command = "usage"),
+                    suppressErrorEvent = true,
+                )
+            val output = (result as? JsonObject)?.get("output")?.jsonPrimitive?.contentOrNull
+            if (output == null) {
+                Log.d(TAG, "account usage: slash.exec /usage returned no output")
+                return null
+            }
+            parseSlashUsageAccountUsage(output) ?: run {
+                Log.d(TAG, "account usage: slash.exec /usage had no account block for active route")
+                AccountUsageResponse()
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Log.d(TAG, "account usage: slash.exec /usage failed: ${e.message}")
+            null
+        }
+    }
+
+    fun refreshAccountUsage() {
+        val state = _uiState.value
+        val sessionId = state.currentSessionId ?: return
+        val runtimeId = runtimeSessionId ?: return
+        if (wsClient.connectionStatus.value != ConnectionStatus.CONNECTED || !state.isSessionReady ||
+            state.isAgentTyping
+        ) {
+            return
+        }
+
+        val scope = runCatching { AuthManager.currentDataScope() }.getOrNull()
+        val profile = scope?.activeProfileId ?: AuthManager.activeProfileId.value
+        val capturedGeneration = sessionGeneration
+        val key =
+            listOf(
+                scope?.toString().orEmpty(),
+                sessionId,
+                runtimeId,
+                capturedGeneration.toString(),
+                state.currentSessionModel.orEmpty(),
+                state.sessionUsage
+                    ?.apiCalls
+                    ?.toString()
+                    .orEmpty(),
+            ).joinToString("\u001f")
+        val now = System.currentTimeMillis()
+        if (key == accountUsageLastFetchKey && now - accountUsageLastFetchMs < ACCOUNT_USAGE_REFRESH_MS) return
+
+        accountUsageLastFetchKey = key
+        accountUsageLastFetchMs = now
+        accountUsageJob?.cancel()
+        val requestSequence = accountUsageRequestSequence.incrementAndGet()
+        accountUsageJob =
+            viewModelScope.launch(ioDispatcher) {
+                val accountDeferred = async { fetchAccountUsage(runtimeId) }
+                val detailDeferred =
+                    async {
+                        try {
+                            when (
+                                val detailResult =
+                                    safeApiRead {
+                                        ApiClient.hermesApi.getSessionDetail(
+                                            sessionId,
+                                            profile,
+                                        )
+                                    }
+                            ) {
+                                is NetworkResult.Success -> {
+                                    val detail = detailResult.data
+                                    val actual = detail.actual_cost_usd?.takeIf { it.isFinite() && it >= 0.0 }
+                                    val estimated = detail.estimated_cost_usd?.takeIf { it.isFinite() && it > 0.0 }
+                                    val (costUsd, costStatus) =
+                                        when {
+                                            actual != null -> actual to "actual"
+                                            estimated != null -> estimated to "estimated"
+                                            else -> null to null
+                                        }
+                                    val provider = detail.billing_provider?.trim()?.takeIf { it.isNotBlank() }
+                                    if (costUsd != null || provider != null) {
+                                        AccountUsageDetail(
+                                            costUsd = costUsd,
+                                            costStatus = costStatus,
+                                            provider = provider,
+                                        )
+                                    } else {
+                                        null
+                                    }
+                                }
+
+                                is NetworkResult.Failure -> {
+                                    null
+                                }
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+                val accountResult = accountDeferred.await()
+                val detailInfo = detailDeferred.await()
+                if (accountResult == null && detailInfo == null) return@launch
+                _uiState.update { current ->
+                    if (
+                        requestSequence != accountUsageRequestSequence.get() ||
+                        current.currentSessionId != sessionId ||
+                        runtimeSessionId != runtimeId ||
+                        sessionGeneration != capturedGeneration ||
+                        runCatching { AuthManager.currentDataScope() }.getOrNull() != scope
+                    ) {
+                        current
+                    } else {
+                        val updatedUsage =
+                            if (detailInfo != null) {
+                                val base = current.sessionUsage ?: UsageSnapshotResponse()
+                                base.copy(
+                                    provider = detailInfo.provider ?: base.provider,
+                                    costUsd = detailInfo.costUsd ?: base.costUsd,
+                                    costStatus = detailInfo.costStatus ?: base.costStatus,
+                                )
+                            } else {
+                                current.sessionUsage
+                            }
+                        current.copy(
+                            accountUsage = accountResult ?: current.accountUsage,
+                            sessionUsage = updatedUsage,
+                        )
+                    }
+                }
+            }
+    }
+
+    private fun cancelAccountUsageRefresh() {
+        accountUsageJob?.cancel()
+        accountUsageJob = null
+        accountUsageLastFetchKey = null
+        accountUsageLastFetchMs = 0L
+        accountUsageRequestSequence.incrementAndGet()
     }
 
     /**
@@ -7622,6 +8592,7 @@ class ChatViewModel(
         // Legacy singles keep questions empty and rely on questionId (nullable).
         val isBatch = !clarify?.questions.isNullOrEmpty()
         val displayQuestions = clarify?.resolvedQuestions.orEmpty()
+        clarify?.let { settledClarifyIds.addAll(it.requestIds) }
         _uiState.update { it.copy(clarifyRequest = null) }
 
         addSystemMessage("Clarify dismissed — no answer sent", persist = true)
@@ -7631,7 +8602,9 @@ class ChatViewModel(
                 wsClient.respondToServerRequest(serverRequestId, buildJsonObject {})
                 return@launch
             }
-            if (isBatch) {
+            // Canonical owner: an empty answer means skipped (#1779).
+            val canonicalParams = canonicalClarifyRespondParams(sessionId, clarify, answer = "")
+            if (isBatch && canonicalParams == null) {
                 // Send dismissal for every question in the batch
                 for (q in displayQuestions) {
                     val params =
@@ -7655,18 +8628,16 @@ class ChatViewModel(
                 // Legacy: only send question_id when the original payload had one.
                 val questionId = clarify?.questionId
                 val params =
-                    mutableMapOf<String, Any>(
-                        "session_id" to sessionId,
-                        "response" to CLARIFY_DISMISS_RESPONSE,
-                        "answer" to CLARIFY_DISMISS_RESPONSE,
-                    )
-                if (clarifyId != null) {
-                    params["clarify_id"] = clarifyId
-                    params["request_id"] = clarifyId
-                }
-                if (questionId != null) {
-                    params["question_id"] = questionId
-                }
+                    canonicalParams ?: buildMap {
+                        put("session_id", sessionId)
+                        put("response", CLARIFY_DISMISS_RESPONSE)
+                        put("answer", CLARIFY_DISMISS_RESPONSE)
+                        if (clarifyId != null) {
+                            put("clarify_id", clarifyId)
+                            put("request_id", clarifyId)
+                        }
+                        if (questionId != null) put("question_id", questionId)
+                    }
                 wsClient.send(
                     method = WsMethods.CLARIFY_RESPOND,
                     params = params,
@@ -7701,7 +8672,8 @@ class ChatViewModel(
     fun respondToApproval(
         action: String,
         requestId: String? = null,
-    ) = approvalsDelegate.respondToApproval(action, requestId)
+        reason: String? = null,
+    ) = approvalsDelegate.respondToApproval(action, requestId, reason)
 
     // ── Sudo / secret prompt flow (issue #524) ──────────────────────────
 
@@ -7827,6 +8799,8 @@ class ChatViewModel(
     // the search logic now lives in the delegate. Safe to remove once all
     // callers migrate directly to the delegate.
 
+    fun onLocaleObserved(localeTag: String) = searchDelegate.onLocaleObserved(localeTag)
+
     fun toggleSearch() = searchDelegate.toggleSearch()
 
     fun setSearchQuery(query: String) = searchDelegate.setSearchQuery(query)
@@ -7878,6 +8852,9 @@ class ChatViewModel(
     }
 
     companion object {
+        /** A paused reply that never starts or completes its continuation reads as stopped after this long. */
+        const val REPLY_PAUSE_CAP_MS = 120_000L
+
         /** Max auto-retry attempts for a failed session.resume (desktop parity). */
         const val MAX_RESUME_RETRIES = 4
 
@@ -7888,4 +8865,11 @@ class ChatViewModel(
         /** Upper bound for the resume retry backoff delay. */
         const val RESUME_RETRY_MAX_MS = 8_000L
     }
+}
+
+/** The `provider/model` label the pill uses, from `GET /api/model/info`; null when unknown. */
+internal fun draftDefaultModelLabel(info: ModelInfoResponse?): String? {
+    val model = info?.model?.takeIf { it.isNotBlank() } ?: return null
+    val provider = info.provider?.takeIf { it.isNotBlank() }
+    return if (provider != null) "$provider/$model" else model
 }

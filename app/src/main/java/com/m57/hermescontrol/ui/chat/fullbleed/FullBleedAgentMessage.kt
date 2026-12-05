@@ -1,6 +1,11 @@
 package com.m57.hermescontrol.ui.chat.fullbleed
 
 import android.content.ClipData
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -13,12 +18,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.ContentCopy
-import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,11 +43,14 @@ import com.m57.hermescontrol.ui.chat.InlineAttachment
 import com.m57.hermescontrol.ui.chat.MarkdownText
 import com.m57.hermescontrol.ui.chat.MessageSegment
 import com.m57.hermescontrol.ui.chat.TokenEstimator
+import com.m57.hermescontrol.ui.chat.artifacts.ArtifactModel
 import com.m57.hermescontrol.ui.chat.components.MessageReactionChips
 import com.m57.hermescontrol.ui.chat.components.ReasoningCard
+import com.m57.hermescontrol.ui.chat.components.SpeechPlaybackButton
 import com.m57.hermescontrol.ui.chat.components.rememberCopyFeedback
 import com.m57.hermescontrol.ui.chat.splitByMedia
 import kotlinx.coroutines.launch
+import com.m57.hermescontrol.ui.common.ExpressiveIconButton as IconButton
 
 /**
  * Full-bleed renderer for ONE agent (assistant) message (issue #866).
@@ -71,7 +76,9 @@ internal fun FullBleedAgentMessage(
     openingAttachmentPath: String? = null,
     canSaveAttachment: Boolean = true,
     onImageClick: (ImageViewerModel) -> Unit = {},
+    onArtifactClick: ((ArtifactModel) -> Unit)? = null,
     isSpeaking: Boolean = false,
+    isPreparingSpeech: Boolean = false,
     onToggleSpeak: (() -> Unit)? = null,
     messageStatsEnabled: Boolean = false,
     showAssistantMessageTokens: Boolean = true,
@@ -94,7 +101,7 @@ internal fun FullBleedAgentMessage(
         if (showReasoning && message.reasoningText.isNotBlank()) {
             ReasoningCard(
                 reasoningText = message.reasoningText,
-                isStreaming = message.isStreaming,
+                isStreaming = message.isStreaming && message.content.isBlank(),
                 searchQuery = reasoningSearchQuery,
                 isCurrentMatch = isCurrentReasoningMatch,
                 searchOffset = reasoningSearchOffset,
@@ -123,6 +130,7 @@ internal fun FullBleedAgentMessage(
                             searchQuery = searchQuery,
                             isCurrentMatch = isCurrentMatch,
                             onImageClick = onImageClick,
+                            onArtifactClick = onArtifactClick,
                         )
                     }
                 }
@@ -148,13 +156,22 @@ internal fun FullBleedAgentMessage(
             MessageReactionChips(message.reactions, Modifier.padding(top = 2.dp))
         }
 
-        if (!message.isStreaming && message.content.isNotBlank()) {
+        AnimatedVisibility(
+            visible = !message.isStreaming && message.content.isNotBlank(),
+            enter =
+                fadeIn(animationSpec = tween(durationMillis = 180)) +
+                    expandVertically(
+                        animationSpec = tween(durationMillis = 180),
+                        expandFrom = Alignment.Top,
+                    ),
+            exit = fadeOut(animationSpec = tween(durationMillis = 120)),
+        ) {
             val showTokenStat =
                 messageStatsEnabled && showAssistantMessageTokens &&
                     message.tokenCount != null && message.tokenCount > 0
             val showTpsStat =
                 messageStatsEnabled && showTokensPerSecond &&
-                    message.tps != null && message.tps > 0.0
+                    TokenEstimator.isDisplayableTps(message.tps)
             FlowRow(
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalArrangement = Arrangement.spacedBy(2.dp),
@@ -177,29 +194,11 @@ internal fun FullBleedAgentMessage(
                     )
                 }
                 if (onToggleSpeak != null) {
-                    IconButton(
+                    SpeechPlaybackButton(
+                        isActive = isSpeaking,
+                        isPreparing = isPreparingSpeech,
                         onClick = onToggleSpeak,
-                        modifier = Modifier.size(28.dp).testTag("fullbleed_speak"),
-                    ) {
-                        Icon(
-                            imageVector =
-                                if (isSpeaking) {
-                                    Icons.Filled.Stop
-                                } else {
-                                    Icons.AutoMirrored.Filled.VolumeUp
-                                },
-                            contentDescription =
-                                stringResource(
-                                    if (isSpeaking) {
-                                        R.string.content_desc_stop_speaking
-                                    } else {
-                                        R.string.content_desc_speak
-                                    },
-                                ),
-                            modifier = Modifier.size(14.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                    }
+                    )
                 }
                 if (showTokenStat) {
                     AssistantStatItem(
@@ -216,7 +215,7 @@ internal fun FullBleedAgentMessage(
                         value =
                             stringResource(
                                 R.string.chat_msg_tps,
-                                TokenEstimator.formatTps(message.tps),
+                                TokenEstimator.formatTps(message.tps ?: 0.0),
                             ),
                         testTag = "fullbleed_tps",
                     )

@@ -9,7 +9,6 @@ import com.m57.hermescontrol.data.local.ComposerDraftStore
 import com.m57.hermescontrol.data.local.SessionListCacheStore
 import com.m57.hermescontrol.data.model.BusySendMode
 import com.m57.hermescontrol.data.remote.ApiClient
-import com.m57.hermescontrol.data.remote.CleartextPolicy
 import com.m57.hermescontrol.data.remote.NetworkError
 import com.m57.hermescontrol.data.remote.NetworkResult
 import com.m57.hermescontrol.data.remote.ServerEndpoint
@@ -46,6 +45,7 @@ data class SettingsUiState(
     val busySendMode: BusySendMode = BusySendMode.CORRECT,
     val typingEffectDelayMs: Int = 30,
     val chatFontScale: Float = 1.0f,
+    val chatPinchZoomEnabled: Boolean = false,
     val messageStatsEnabled: Boolean = false,
     val showUserMessageTokens: Boolean = true,
     val showAssistantMessageTokens: Boolean = true,
@@ -55,6 +55,8 @@ data class SettingsUiState(
     val keepScreenAwake: Boolean = false,
     val keepConnectedInBackground: Boolean = false,
     val notifySessionCompletions: Boolean = false,
+    val notifyCronCompletions: Boolean = false,
+    val notifyCronAcrossConnections: Boolean = false,
     val notifyKanbanAlerts: Boolean = true,
     val profiles: List<ConnectionProfile> = emptyList(),
     val selectedProfileId: String? = null,
@@ -71,7 +73,6 @@ data class SettingsUiState(
     val showDeleteConfirm: Boolean = false,
     val profileToDeleteId: String? = null,
     val profileToDeleteName: String = "",
-    val navigateToLogin: Boolean = false,
 )
 
 class SettingsViewModel(
@@ -99,6 +100,7 @@ class SettingsViewModel(
         val busySendMode = AuthManager.getBusySendMode()
         val typingEffectDelayMs = AuthManager.getTypingEffectDelayMs()
         val chatFontScale = AuthManager.getChatFontScale()
+        val chatPinchZoomEnabled = AuthManager.isChatPinchZoomEnabled()
         val messageStatsEnabled = AuthManager.isMessageStatsEnabled()
         val showUserMessageTokens = AuthManager.isUserMessageTokensEnabled()
         val showAssistantMessageTokens = AuthManager.isAssistantMessageTokensEnabled()
@@ -108,6 +110,7 @@ class SettingsViewModel(
         val keepScreenAwake = AuthManager.isKeepScreenAwake()
         val keepConnectedInBackground = AuthManager.isKeepConnectedInBackground()
         val notifySessionCompletions = AuthManager.isNotifySessionCompletions()
+        val notifyCronCompletions = AuthManager.isNotifyCronCompletions()
         val notifyKanbanAlerts = AuthManager.isNotifyKanbanAlerts()
         val profiles = AuthManager.getConnectionProfiles()
         val appLanguage = AuthManager.getAppLanguage()
@@ -115,7 +118,7 @@ class SettingsViewModel(
             profiles.firstOrNull { p -> p.id == selectedId }?.name ?: ""
         val transportWarning =
             runCatching {
-                ServerEndpoint.parse(baseUrl, CleartextPolicy.ALLOW_WITH_WARNING).securityWarning
+                ServerEndpoint.parseForBuild(baseUrl).securityWarning
             }.getOrNull()
         _uiState.update {
             it.copy(
@@ -131,6 +134,7 @@ class SettingsViewModel(
                 busySendMode = busySendMode,
                 typingEffectDelayMs = typingEffectDelayMs,
                 chatFontScale = chatFontScale,
+                chatPinchZoomEnabled = chatPinchZoomEnabled,
                 messageStatsEnabled = messageStatsEnabled,
                 showUserMessageTokens = showUserMessageTokens,
                 showAssistantMessageTokens = showAssistantMessageTokens,
@@ -140,6 +144,8 @@ class SettingsViewModel(
                 keepScreenAwake = keepScreenAwake,
                 keepConnectedInBackground = keepConnectedInBackground,
                 notifySessionCompletions = notifySessionCompletions,
+                notifyCronCompletions = notifyCronCompletions,
+                notifyCronAcrossConnections = AuthManager.isNotifyCronAcrossConnections(),
                 notifyKanbanAlerts = notifyKanbanAlerts,
                 profiles = profiles,
                 selectedProfileId = selectedId,
@@ -188,20 +194,7 @@ class SettingsViewModel(
         }
     }
 
-    // ── Profile add/edit dialog ──────────────────────────────────────────
-
-    fun openAddProfile() {
-        _uiState.update {
-            it.copy(
-                showProfileDialog = true,
-                editingProfileId = null,
-                dialogProfileName = "",
-                dialogProfileBaseUrl = ServerEndpoint.DEFAULT_BASE_URL,
-                dialogProfileToken = "",
-                dialogProfileError = null,
-            )
-        }
-    }
+    // ── Profile edit dialog ──────────────────────────────────────────
 
     fun openEditProfile(profileId: String) {
         val profile = AuthManager.getConnectionProfiles().firstOrNull { it.id == profileId } ?: return
@@ -230,7 +223,7 @@ class SettingsViewModel(
         val trimmed = value.trim()
         val error =
             runCatching {
-                ServerEndpoint.parse(trimmed, CleartextPolicy.ALLOW_WITH_WARNING)
+                ServerEndpoint.parseForBuild(trimmed)
             }.exceptionOrNull()?.message
         _uiState.update { it.copy(dialogProfileBaseUrl = trimmed, dialogProfileError = error) }
     }
@@ -247,47 +240,27 @@ class SettingsViewModel(
         if (name.isBlank()) return
         val normalized =
             runCatching {
-                ServerEndpoint.parse(baseUrl, CleartextPolicy.ALLOW_WITH_WARNING).baseUrl.toString()
+                ServerEndpoint.parseForBuild(baseUrl).baseUrl.toString()
             }.getOrNull() ?: return
         val token = state.dialogProfileToken
 
+        val editingId = state.editingProfileId ?: return
         val profiles = AuthManager.getConnectionProfiles().toMutableList()
-        val editingId = state.editingProfileId
+        val index = profiles.indexOfFirst { it.id == editingId }
+        if (index == -1) return
         val activeEndpointChanged =
-            editingId != null &&
-                editingId == AuthManager.getSelectedProfileId() &&
-                profiles.firstOrNull { it.id == editingId }?.resolveBaseUrl(AuthManager.getBaseUrl()) != normalized
+            editingId == AuthManager.getSelectedProfileId() &&
+                profiles[index].resolveBaseUrl(AuthManager.getBaseUrl()) != normalized
 
-        if (editingId != null) {
-            // Update existing profile
-            val index = profiles.indexOfFirst { it.id == editingId }
-            if (index == -1) return
-            val oldToken = AuthManager.getProfileToken(editingId)
-            profiles[index] = profiles[index].copy(name = name, baseUrl = normalized)
-            AuthManager.saveConnectionProfiles(profiles)
-            if (token != oldToken) {
-                AuthManager.setProfileToken(editingId, token)
-            }
-        } else {
-            // Add new profile
-            val newProfile =
-                ConnectionProfile(
-                    name = name,
-                    baseUrl = normalized,
-                    wsAuthParam = "token",
-                )
-            profiles.add(newProfile)
-            AuthManager.saveConnectionProfiles(profiles)
-            AuthManager.setProfileToken(newProfile.id, "")
-            _uiState.update { it.copy(navigateToLogin = true) }
-        }
+        val oldToken = AuthManager.getProfileToken(editingId)
+        profiles[index] = profiles[index].copy(name = name, baseUrl = normalized)
+        AuthManager.saveConnectionProfiles(profiles)
+        if (token != oldToken) AuthManager.setProfileToken(editingId, token)
 
         closeProfileDialog()
         viewModelScope.launch(ioDispatcher) {
             withContext(NonCancellable) {
-                if (editingId == null) {
-                    ProfileSwitchCoordinator.prepareConnectionProfile(profiles.last().id)
-                } else if (editingId == AuthManager.getSelectedProfileId()) {
+                if (editingId == AuthManager.getSelectedProfileId()) {
                     if (activeEndpointChanged) AuthManager.setActiveProfileId(null)
                     // Endpoint/auth changes on the active connection must move the socket too.
                     ProfileSwitchCoordinator.switchConnectionProfile(editingId)
@@ -339,7 +312,7 @@ class SettingsViewModel(
         val trimmed = value.trim()
         val transportWarning =
             runCatching {
-                ServerEndpoint.parse(trimmed, CleartextPolicy.ALLOW_WITH_WARNING).securityWarning
+                ServerEndpoint.parseForBuild(trimmed).securityWarning
             }.getOrNull()
         _uiState.update { it.copy(baseUrl = trimmed, transportWarning = transportWarning, isSaved = false) }
     }
@@ -398,6 +371,11 @@ class SettingsViewModel(
         AuthManager.setChatFontScale(scale)
     }
 
+    fun onChatPinchZoomEnabledChange(enabled: Boolean) {
+        _uiState.update { it.copy(chatPinchZoomEnabled = enabled, isSaved = false) }
+        AuthManager.setChatPinchZoomEnabled(enabled)
+    }
+
     fun onMessageStatsEnabledChange(enabled: Boolean) {
         _uiState.update { it.copy(messageStatsEnabled = enabled, isSaved = false) }
         AuthManager.setMessageStatsEnabled(enabled)
@@ -449,6 +427,16 @@ class SettingsViewModel(
         AuthManager.setNotifySessionCompletions(enabled)
     }
 
+    fun onNotifyCronAcrossConnectionsChange(enabled: Boolean) {
+        AuthManager.setNotifyCronAcrossConnections(enabled)
+        _uiState.update { it.copy(notifyCronAcrossConnections = enabled) }
+    }
+
+    fun onNotifyCronCompletionsChange(enabled: Boolean) {
+        _uiState.update { it.copy(notifyCronCompletions = enabled) }
+        AuthManager.setNotifyCronCompletions(enabled)
+    }
+
     fun onNotifyKanbanAlertsChange(enabled: Boolean) {
         _uiState.update { it.copy(notifyKanbanAlerts = enabled) }
         AuthManager.setNotifyKanbanAlerts(enabled)
@@ -458,6 +446,20 @@ class SettingsViewModel(
     fun refreshKeepConnectedInBackground() {
         val enabled = AuthManager.isKeepConnectedInBackground()
         _uiState.update { it.copy(keepConnectedInBackground = enabled) }
+    }
+
+    /** Reconcile saved connections with changes made through Connection Settings or sign-in. */
+    fun refreshConnectionProfiles() {
+        val selectedId = AuthManager.getSelectedProfileId()
+        val baseUrl = AuthManager.getBaseUrl()
+        val profiles = AuthManager.getConnectionProfiles()
+        _uiState.update {
+            it.copy(
+                baseUrl = baseUrl,
+                profiles = profiles,
+                selectedProfileId = selectedId,
+            )
+        }
     }
 
     /** Clear all auth credentials — logs out and returns to landing screen. */
@@ -478,7 +480,7 @@ class SettingsViewModel(
         val state = _uiState.value
         val normalized =
             runCatching {
-                ServerEndpoint.parse(state.baseUrl, CleartextPolicy.ALLOW_WITH_WARNING).baseUrl.toString()
+                ServerEndpoint.parseForBuild(state.baseUrl).baseUrl.toString()
             }.getOrNull() ?: ServerEndpoint.DEFAULT_BASE_URL
 
         AuthManager.setBaseUrl(normalized)

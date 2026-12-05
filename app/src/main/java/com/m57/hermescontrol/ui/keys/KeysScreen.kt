@@ -45,22 +45,17 @@ import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Forum
 import androidx.compose.material.icons.outlined.SmartToy
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -103,7 +98,13 @@ import com.m57.hermescontrol.ui.common.SkeletonListState
 import com.m57.hermescontrol.ui.common.StatusBadge
 import com.m57.hermescontrol.ui.common.StatusBadgeType
 import com.m57.hermescontrol.ui.common.ToastEffect
+import com.m57.hermescontrol.ui.common.maskedSecret
 import kotlinx.coroutines.launch
+import com.m57.hermescontrol.ui.common.ExpressiveButton as Button
+import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
+import com.m57.hermescontrol.ui.common.ExpressiveIconButton as IconButton
+import com.m57.hermescontrol.ui.common.ExpressiveOutlinedButton as OutlinedButton
+import com.m57.hermescontrol.ui.common.ExpressiveTextButton as TextButton
 
 private const val FILTER_ALL = "ALL"
 
@@ -456,7 +457,8 @@ private fun AddKeyDialog(
                     },
                     enabled = !isAdding,
                 )
-
+                // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                @Suppress("DEPRECATION")
                 OutlinedTextField(
                     value = newKeyValue,
                     onValueChange = onValueChange,
@@ -540,10 +542,8 @@ private fun EnvVarCard(
     val displayValue =
         if (isRevealed) {
             revealedValue.orEmpty()
-        } else if (config.isSet) {
-            config.redactedValue ?: "••••••••••••"
         } else {
-            stringResource(R.string.keys_label_not_configured)
+            maskedKeyValue(config) ?: stringResource(R.string.keys_label_not_configured)
         }
 
     val copiedMessage = stringResource(R.string.keys_copied_toast)
@@ -673,6 +673,8 @@ private fun EnvVarCard(
             // Value Display Box (Single-line, horizontally scrollable) or Edit Form
             if (isEditing) {
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                    @Suppress("DEPRECATION")
                     OutlinedTextField(
                         value = editedValue,
                         onValueChange = { editedValue = it },
@@ -875,3 +877,5 @@ private fun RestartBanner(
         }
     }
 }
+
+internal fun maskedKeyValue(config: EnvVarConfig): String? = maskedSecret(config.isSet)
