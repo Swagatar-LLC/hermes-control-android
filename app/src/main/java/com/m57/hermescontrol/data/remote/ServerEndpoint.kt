@@ -1,5 +1,6 @@
 package com.m57.hermescontrol.data.remote
 
+import com.m57.hermescontrol.BuildConfig
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
@@ -129,7 +130,12 @@ class ServerEndpoint private constructor(
             return ServerEndpoint(normalized, warning)
         }
 
-        fun parseForBuild(rawValue: String): ServerEndpoint = parse(rawValue, CleartextPolicy.ALLOW_WITH_WARNING)
+        // Fork policy: release builds are HTTPS-only (network_security_config also denies cleartext).
+        fun parseForBuild(rawValue: String): ServerEndpoint =
+            parse(
+                rawValue,
+                if (BuildConfig.ALLOW_CLEARTEXT) CleartextPolicy.ALLOW_WITH_WARNING else CleartextPolicy.DENY,
+            )
 
         /** Preserve the pre-migration HTTP behavior for an existing install. */
         fun fromLegacy(
