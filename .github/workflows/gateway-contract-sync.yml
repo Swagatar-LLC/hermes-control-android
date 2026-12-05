@@ -66,6 +66,14 @@ jobs:
 
             CI runs the unit tests, including GatewayRouteContractTest, against the updated contract. Check the PR's CI results; they are not known when this PR is created.
 
+            ## Rigor spine
+
+            Premise: the vendored contract matches hermes-agent main. Falsifier: GatewayRouteContractTest fails against it. Unknown until CI runs.
+
+            ## Security review
+
+            Asset: the RPC method/route contract the client trusts. Automated snapshot; a reviewer must check any added or removed methods by hand.
+
             ## Screenshots
 
             N/A: no UI changes.
