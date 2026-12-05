@@ -7,6 +7,7 @@ import com.m57.hermescontrol.data.remote.DashboardSessionTokenRefresher
 import com.m57.hermescontrol.data.remote.OkHttpProvider
 import com.m57.hermescontrol.data.remote.buildFakePersistentCookieJar
 import com.m57.hermescontrol.data.remote.mockSystemServerTrust
+import com.m57.hermescontrol.data.ws.contract.PromptImageRef
 import io.mockk.coEvery
 import io.mockk.every
 import io.mockk.mockk
@@ -16,6 +17,7 @@ import io.mockk.unmockkAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import okhttp3.Response
@@ -29,6 +31,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -208,6 +211,87 @@ class GatewayContractFramesTest {
                 assertMatchesContract(frame)
             }
         }
+    }
+
+    @Test
+    fun sessionAuthorityPromptCarriesSubmissionId() {
+        val frame =
+            captureFrame(WsMethods.PROMPT_SUBMIT, readyPayload = """{"session_authority":true}""") {
+                HermesWsClient.sendMessage("s1", "hello")
+            }
+        val params = frame["params"] as JsonObject
+        val id = (params["submission_id"] as? JsonPrimitive)?.content
+        assertTrue("session-authority prompt.submit needs a submission_id", !id.isNullOrEmpty())
+        assertEquals(id, UUID.fromString(id).toString())
+        assertMatchesContract(frame)
+    }
+
+    @Test
+    fun authorityPromptSerializesImageRefsForImageOnlySend() {
+        val image = PromptImageRef("/h/cache/images/upload.webp", "image/webp")
+        val frame =
+            captureFrame(WsMethods.PROMPT_SUBMIT, readyPayload = """{"session_authority":true}""") {
+                HermesWsClient.sendMessageWithImages("s1", "", listOf(image), queued = true)
+            }
+        val params = frame["params"] as JsonObject
+        assertEquals(JsonPrimitive(""), params["text"])
+        assertEquals(JsonPrimitive(true), params["queued"])
+        assertTrue(params.containsKey("submission_id"))
+        assertEquals(
+            JsonArray(
+                listOf(JsonObject(mapOf("path" to JsonPrimitive(image.path), "mime" to JsonPrimitive(image.mime)))),
+            ),
+            params["attachments"],
+        )
+        val problems = GatewayContract.routeParamProblems(WsMethods.PROMPT_SUBMIT, params.keys, true)
+        assertTrue(problems.joinToString("\n"), problems.isEmpty())
+    }
+
+    @Test
+    fun imageRefsAreOmittedOnLegacyAndWhenEmptyOnAuthority() {
+        val legacy =
+            captureFrame(WsMethods.PROMPT_SUBMIT, readyPayload = "{}") {
+                HermesWsClient.sendMessageWithImages(
+                    "s1",
+                    "legacy",
+                    listOf(PromptImageRef("/h/cache/images/upload.webp", "image/webp")),
+                )
+            }
+        assertFalse((legacy["params"] as JsonObject).containsKey("attachments"))
+
+        HermesWsClient.disconnect(clearPendingMessages = true)
+        val authority =
+            captureFrame(WsMethods.PROMPT_SUBMIT, readyPayload = """{"session_authority":true}""") {
+                HermesWsClient.sendMessageWithImages("s1", "text only", emptyList())
+            }
+        assertFalse((authority["params"] as JsonObject).containsKey("attachments"))
+    }
+
+    @Test
+    fun legacyPromptOmitsSubmissionId() {
+        for (ready in listOf("{}", """{"session_authority":false}""")) {
+            HermesWsClient.disconnect(clearPendingMessages = true)
+            val frame =
+                captureFrame(WsMethods.PROMPT_SUBMIT, readyPayload = ready) {
+                    HermesWsClient.sendMessage("s1", "hello")
+                }
+            assertFalse(ready, (frame["params"] as JsonObject).containsKey("submission_id"))
+        }
+    }
+
+    @Test
+    fun usageIsRequestedAsSessionStatsOnlyOnTheAuthorityRoute() {
+        val stats =
+            captureFrame(WsMethods.SESSION_STATS, readyPayload = """{"session_authority":true}""") {
+                HermesWsClient.request(WsMethods.SESSION_USAGE, mapOf("session_id" to "s1"))
+            }
+        assertEquals(WsMethods.SESSION_STATS, (stats["method"] as JsonPrimitive).content)
+        HermesWsClient.disconnect(clearPendingMessages = true)
+        val legacy =
+            captureFrame(WsMethods.SESSION_USAGE, readyPayload = "{}") {
+                HermesWsClient.request(WsMethods.SESSION_USAGE, mapOf("session_id" to "s1"))
+            }
+        assertEquals(WsMethods.SESSION_USAGE, (legacy["method"] as JsonPrimitive).content)
     }
 
     @Test

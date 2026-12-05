@@ -12,15 +12,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -39,10 +35,12 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.m57.hermescontrol.R
 import com.m57.hermescontrol.applock.AlertDialog
 import com.m57.hermescontrol.data.remote.requiresLocalNetworkPermission
+import com.m57.hermescontrol.data.tunnel.AddGatewayTunnel
 import com.m57.hermescontrol.data.tunnel.SshAuthMode
 import com.m57.hermescontrol.data.tunnel.SshTunnelConfig
 import com.m57.hermescontrol.data.tunnel.SshTunnelController
 import com.m57.hermescontrol.data.tunnel.SshTunnelFailure
+import com.m57.hermescontrol.data.tunnel.SshTunnelHost
 import com.m57.hermescontrol.data.tunnel.SshTunnelProblem
 import com.m57.hermescontrol.data.tunnel.SshTunnelState
 import com.m57.hermescontrol.data.tunnel.SshTunnelStore
@@ -52,6 +50,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.IOException
+import com.m57.hermescontrol.ui.common.ExpressiveButton as Button
+import com.m57.hermescontrol.ui.common.ExpressiveOutlinedButton as OutlinedButton
+import com.m57.hermescontrol.ui.common.ExpressiveSwitch as Switch
+import com.m57.hermescontrol.ui.common.ExpressiveTextButton as TextButton
 
 /** String resource for a tunnel failure, shared with the sign-in flow. */
 fun sshTunnelFailureMessage(reason: SshTunnelFailure): Int =
@@ -81,10 +83,11 @@ private fun sshTunnelProblemMessage(problem: SshTunnelProblem): Int =
  * them never changes the URL itself — only the socket that carries it.
  */
 @Composable
-fun SshTunnelButton(
+internal fun SshTunnelButton(
     baseUrl: String,
     enabled: Boolean = true,
     onSaved: () -> Unit,
+    candidateTunnel: AddGatewayTunnel? = null,
 ) {
     val origin = remember(baseUrl) { tunnelOriginOf(baseUrl) }
     var editing by remember(baseUrl) { mutableStateOf(false) }
@@ -99,6 +102,7 @@ fun SshTunnelButton(
         SshTunnelDialog(
             origin = origin,
             dashboardHost = remember(baseUrl) { runCatching { java.net.URI(baseUrl).host }.getOrNull().orEmpty() },
+            tunnelHost = candidateTunnel ?: SshTunnelController,
             onClosed = { saved ->
                 editing = false
                 if (saved) onSaved()
@@ -111,6 +115,7 @@ fun SshTunnelButton(
 private fun SshTunnelDialog(
     origin: String,
     dashboardHost: String,
+    tunnelHost: SshTunnelHost,
     onClosed: (saved: Boolean) -> Unit,
 ) {
     val context = LocalContext.current
@@ -133,8 +138,8 @@ private fun SshTunnelDialog(
     }
     var saving by remember(origin) { mutableStateOf(false) }
     var saved by remember(origin) { mutableStateOf(false) }
-    val tunnelState by SshTunnelController.state.collectAsStateWithLifecycle()
-    val activeOrigin by SshTunnelController.activeOrigin.collectAsStateWithLifecycle()
+    val tunnelState by tunnelHost.state.collectAsStateWithLifecycle()
+    val activeOrigin by tunnelHost.activeOrigin.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
 
     var pendingSaveConfig by remember(origin) { mutableStateOf<SshTunnelConfig?>(null) }
@@ -145,7 +150,7 @@ private fun SshTunnelDialog(
         try {
             withContext(Dispatchers.IO) {
                 SshTunnelStore.save(origin, config)
-                SshTunnelController.applyForBaseUrl(origin)
+                tunnelHost.applyForBaseUrl(origin)
             }
             persistedConfig = config
             saved = true
@@ -300,6 +305,8 @@ private fun SshTunnelDialog(
                     )
                 }
                 if (draft.authMode == SshAuthMode.PASSWORD) {
+                    // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                    @Suppress("DEPRECATION")
                     OutlinedTextField(
                         value = draft.password,
                         onValueChange = {
@@ -327,6 +334,8 @@ private fun SshTunnelDialog(
                         keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii),
                         modifier = Modifier.fillMaxWidth(),
                     )
+                    // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                    @Suppress("DEPRECATION")
                     OutlinedTextField(
                         value = draft.passphrase,
                         onValueChange = {
@@ -389,6 +398,7 @@ private fun SshTunnelDialog(
                             state = tunnelState,
                             persistedHost = persisted.host,
                             persistedPort = persisted.port,
+                            tunnelHost = tunnelHost,
                         )
                     }
                 }
@@ -412,6 +422,7 @@ private fun SshTunnelStatus(
     state: SshTunnelState,
     persistedHost: String,
     persistedPort: Int,
+    tunnelHost: SshTunnelHost = SshTunnelController,
 ) {
     val message =
         when (state) {
@@ -452,7 +463,7 @@ private fun SshTunnelStatus(
         if (state is SshTunnelState.AwaitingHostKey) {
             Button(
                 onClick = {
-                    SshTunnelController.acceptPendingHostKey(
+                    tunnelHost.acceptPendingHostKey(
                         host = state.host,
                         keyType = state.keyType,
                         fingerprint = state.fingerprint,
@@ -465,7 +476,7 @@ private fun SshTunnelStatus(
         if (state is SshTunnelState.Failed && state.reason == SshTunnelFailure.HOST_KEY_CHANGED) {
             TextButton(
                 onClick = {
-                    SshTunnelController.forgetHostKey(
+                    tunnelHost.forgetHostKey(
                         host = persistedHost,
                         port = persistedPort,
                     )

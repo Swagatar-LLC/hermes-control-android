@@ -9,7 +9,6 @@ import androidx.compose.material.icons.filled.Build
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Error
 import androidx.compose.material.icons.filled.Warning
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -24,11 +23,50 @@ import androidx.compose.ui.unit.dp
 import com.m57.hermescontrol.R
 import com.m57.hermescontrol.theme.HermesStatusColors
 import com.m57.hermescontrol.theme.LocalHermesStatusColors
+import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
+
+/**
+ * Execution-state indicator shared by the collapsed tool line and the
+ * expanded tool card header: spinner while running, else a status vector.
+ */
+@Composable
+internal fun ToolStatusIndicator(
+    message: ChatMessage,
+    contentColor: Color,
+    statusColors: HermesStatusColors,
+    modifier: Modifier = Modifier,
+) {
+    if (message.isToolRunning) {
+        CircularProgressIndicator(
+            modifier = modifier.size(14.dp),
+            strokeWidth = 2.dp,
+            color = MaterialTheme.colorScheme.secondary,
+        )
+    } else {
+        val icon =
+            when (message.toolStatus) {
+                ToolStatus.COMPLETED -> Icons.Filled.CheckCircle
+                ToolStatus.FAILED -> Icons.Filled.Error
+                else -> Icons.Filled.Build
+            }
+        val tint =
+            when (message.toolStatus) {
+                ToolStatus.COMPLETED -> statusColors.success
+                ToolStatus.FAILED -> statusColors.error
+                else -> contentColor
+            }
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            modifier = modifier.size(14.dp),
+            tint = tint,
+        )
+    }
+}
 
 @Composable
 internal fun ToolBubbleHeader(
     message: ChatMessage,
-    config: ToolDisplayConfig,
     contentColor: Color,
     statusColors: HermesStatusColors,
     displayName: String? = null,
@@ -39,33 +77,11 @@ internal fun ToolBubbleHeader(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        // Status icon or spinner
-        if (message.isToolRunning) {
-            CircularProgressIndicator(
-                modifier = Modifier.size(14.dp),
-                strokeWidth = 2.dp,
-                color = MaterialTheme.colorScheme.secondary,
-            )
-        } else {
-            val icon =
-                when (message.toolStatus) {
-                    ToolStatus.COMPLETED -> Icons.Filled.CheckCircle
-                    ToolStatus.FAILED -> Icons.Filled.Error
-                    else -> Icons.Filled.Build
-                }
-            val tint =
-                when (message.toolStatus) {
-                    ToolStatus.COMPLETED -> statusColors.success
-                    ToolStatus.FAILED -> statusColors.error
-                    else -> contentColor.copy(alpha = 0.6f)
-                }
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(14.dp),
-                tint = tint,
-            )
-        }
+        ToolStatusIndicator(
+            message = message,
+            contentColor = contentColor,
+            statusColors = statusColors,
+        )
 
         Text(
             text =

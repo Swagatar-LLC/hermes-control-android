@@ -131,6 +131,308 @@ class ChatPromptProtocolTest {
     }
 
     @Test
+    fun canonicalClarifyBatch_lastLockSettlesEvenWhenResolvedCancelClearedCardFirst() {
+        // #1779: the lock that empties `remaining` settles the request; the server's
+        // `request.cancel {reason: resolved}` can clear the card before the lock reply lands.
+        val mockWsClient = mockk<HermesWsClient>(relaxed = true)
+        every { mockWsClient.canonicalClarifyBatch } returns true
+        val scope = TestScope(dispatcher)
+        val uiState =
+            MutableStateFlow(
+                ChatUiState(
+                    currentSessionId = "session-1",
+                    isAgentTyping = false,
+                    clarifyRequest =
+                        ClarifyUi(
+                            text = "",
+                            questions = listOf(ClarifyQuestionUi(qid = "q0", question = "First?")),
+                            serverRequestId = "srq-race",
+                        ),
+                ),
+            )
+        coEvery { mockWsClient.call(RpcMethods.CLARIFY_LOCK, any()) } answers {
+            uiState.value = uiState.value.copy(clarifyRequest = null, isAgentTyping = true)
+            ClarifyLockResult(status = "ok", remaining = emptyList())
+        }
+        val settled = mutableListOf<String>()
+        val persisted = mutableListOf<ChatMessage>()
+        val delegate =
+            ChatClarifyDelegate(
+                uiState = uiState,
+                scope = scope,
+                ioDispatcher = dispatcher,
+                persistMessage = { msg, _ -> persisted.add(msg) },
+                wsClient = mockWsClient,
+                markClarifySettled = { settled.addAll(it) },
+            )
+
+        delegate.respondToClarifyBatch(mapOf("q0" to "yes"))
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertNull(uiState.value.clarifyRequest)
+        assertEquals(listOf("srq-race"), settled)
+        assertEquals(
+            DisplayKind.CLARIFY_RESPONSE,
+            uiState.value.messages
+                .last()
+                .displayKind,
+        )
+        assertEquals(1, persisted.size)
+    }
+
+    @Test
+    fun canonicalClarifyBatch_lastLockClearsCardAndMarksSettled() {
+        val mockWsClient = mockk<HermesWsClient>(relaxed = true)
+        every { mockWsClient.canonicalClarifyBatch } returns true
+        coEvery {
+            mockWsClient.call(RpcMethods.CLARIFY_LOCK, any())
+        } returnsMany
+            listOf(
+                ClarifyLockResult(status = "ok", remaining = listOf("q1")),
+                ClarifyLockResult(status = "ok", remaining = emptyList()),
+            )
+        val scope = TestScope(dispatcher)
+        val uiState =
+            MutableStateFlow(
+                ChatUiState(
+                    currentSessionId = "session-1",
+                    clarifyRequest =
+                        ClarifyUi(
+                            text = "",
+                            questions =
+                                listOf(
+                                    ClarifyQuestionUi(qid = "q0", question = "First?"),
+                                    ClarifyQuestionUi(qid = "q1", question = "Second?"),
+                                ),
+                            serverRequestId = "srq-two",
+                        ),
+                ),
+            )
+        val settled = mutableListOf<String>()
+        val delegate =
+            ChatClarifyDelegate(
+                uiState = uiState,
+                scope = scope,
+                ioDispatcher = dispatcher,
+                persistMessage = { _, _ -> },
+                wsClient = mockWsClient,
+                markClarifySettled = { settled.addAll(it) },
+            )
+
+        delegate.respondToClarifyBatch(mapOf("q0" to "a", "q1" to "b"))
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertNull(uiState.value.clarifyRequest)
+        assertEquals(listOf("srq-two"), settled)
+    }
+
+    @Test
+    fun clarify1815_replayOfSameRequestInFlightIsClearedOnSettle() {
+        // #1815: a replay that re-created the card mid-flight carries other id fields (or none).
+        // The settle clears any card that names the same request, not only the original object.
+        val mockWsClient = mockk<HermesWsClient>(relaxed = true)
+        every { mockWsClient.canonicalClarifyBatch } returns true
+        val scope = TestScope(dispatcher)
+        val original =
+            ClarifyUi(
+                text = "",
+                clarifyId = "prompt-1815",
+                questions = listOf(ClarifyQuestionUi(qid = "q0", question = "First?")),
+                serverRequestId = "srq-1815",
+            )
+        val uiState = MutableStateFlow(ChatUiState(currentSessionId = "session-1", clarifyRequest = original))
+        coEvery { mockWsClient.call(RpcMethods.CLARIFY_LOCK, any()) } answers {
+            // Replay keyed only by the prompt id, with no server request id.
+            uiState.value = uiState.value.copy(clarifyRequest = original.copy(serverRequestId = null))
+            ClarifyLockResult(status = "ok", remaining = emptyList())
+        }
+        val settled = mutableListOf<String>()
+        val delegate =
+            ChatClarifyDelegate(
+                uiState = uiState,
+                scope = scope,
+                ioDispatcher = dispatcher,
+                persistMessage = { _, _ -> },
+                wsClient = mockWsClient,
+                markClarifySettled = { settled.addAll(it) },
+            )
+
+        delegate.respondToClarifyBatch(mapOf("q0" to "yes"))
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertNull(uiState.value.clarifyRequest)
+        assertEquals(setOf("srq-1815", "prompt-1815"), settled.toSet())
+        assertEquals(1, uiState.value.messages.size)
+    }
+
+    @Test
+    fun clarify1815_cardClearsOnSubmitAndComesBackOnlyOnFailure() {
+        val mockWsClient = mockk<HermesWsClient>(relaxed = true)
+        every { mockWsClient.canonicalClarifyBatch } returns true
+        val scope = TestScope(dispatcher)
+        val uiState =
+            MutableStateFlow(
+                ChatUiState(
+                    currentSessionId = "session-1",
+                    clarifyRequest =
+                        ClarifyUi(
+                            text = "",
+                            questions = listOf(ClarifyQuestionUi(qid = "q0", question = "First?")),
+                            serverRequestId = "srq-1815-fail",
+                        ),
+                ),
+            )
+        var cardDuringLock: ClarifyUi? = null
+        var submittingDuringLock = false
+        lateinit var delegate: ChatClarifyDelegate
+        coEvery { mockWsClient.call(RpcMethods.CLARIFY_LOCK, any()) } answers {
+            cardDuringLock = uiState.value.clarifyRequest
+            submittingDuringLock = delegate.isSubmitting("srq-1815-fail")
+            throw java.io.IOException("socket closed")
+        }
+        delegate =
+            ChatClarifyDelegate(
+                uiState = uiState,
+                scope = scope,
+                ioDispatcher = dispatcher,
+                persistMessage = { _, _ -> },
+                wsClient = mockWsClient,
+            )
+
+        delegate.respondToClarifyBatch(mapOf("q0" to "yes"))
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertNull(cardDuringLock)
+        org.junit.Assert.assertTrue(submittingDuringLock)
+        org.junit.Assert.assertFalse(delegate.isSubmitting("srq-1815-fail"))
+        assertEquals("srq-1815-fail", uiState.value.clarifyRequest?.serverRequestId)
+        assertEquals("socket closed", uiState.value.errorMessage)
+        org.junit.Assert.assertFalse(uiState.value.isAgentTyping)
+    }
+
+    @Test
+    fun clarify1824_answerEchoShowsOnSubmitBeforeTheLockSettles() {
+        val mockWsClient = mockk<HermesWsClient>(relaxed = true)
+        every { mockWsClient.canonicalClarifyBatch } returns true
+        val scope = TestScope(dispatcher)
+        val uiState =
+            MutableStateFlow(
+                ChatUiState(
+                    currentSessionId = "session-1",
+                    clarifyRequest =
+                        ClarifyUi(
+                            text = "",
+                            questions = listOf(ClarifyQuestionUi(qid = "q0", question = "First?")),
+                            serverRequestId = "srq-1824",
+                        ),
+                ),
+            )
+        var echoDuringLock: List<ChatMessage> = emptyList()
+        coEvery { mockWsClient.call(RpcMethods.CLARIFY_LOCK, any()) } answers {
+            echoDuringLock = uiState.value.messages
+            ClarifyLockResult(status = "ok", remaining = emptyList())
+        }
+        val persisted = mutableListOf<ChatMessage>()
+        val delegate =
+            ChatClarifyDelegate(
+                uiState = uiState,
+                scope = scope,
+                ioDispatcher = dispatcher,
+                persistMessage = { msg, _ -> persisted.add(msg) },
+                wsClient = mockWsClient,
+            )
+
+        delegate.respondToClarifyBatch(mapOf("q0" to "yes"))
+
+        // Visible at once, before any lock round-trip runs.
+        val echo = uiState.value.messages.single()
+        assertEquals(DisplayKind.CLARIFY_RESPONSE, echo.displayKind)
+        assertEquals("yes", echo.content)
+        assertNull(uiState.value.clarifyRequest)
+
+        dispatcher.scheduler.advanceUntilIdle()
+
+        assertEquals(listOf(echo.id), echoDuringLock.map { it.id })
+        // One echo only: the settle path must not append it a second time.
+        assertEquals(listOf(echo.id), uiState.value.messages.map { it.id })
+        assertEquals(listOf(echo.id), persisted.map { it.id })
+    }
+
+    @Test
+    fun clarify1824_answerEchoIsDroppedWhenTheLockFails() {
+        val mockWsClient = mockk<HermesWsClient>(relaxed = true)
+        every { mockWsClient.canonicalClarifyBatch } returns true
+        coEvery { mockWsClient.call(RpcMethods.CLARIFY_LOCK, any()) } throws java.io.IOException("socket closed")
+        val scope = TestScope(dispatcher)
+        val uiState =
+            MutableStateFlow(
+                ChatUiState(
+                    currentSessionId = "session-1",
+                    clarifyRequest =
+                        ClarifyUi(
+                            text = "",
+                            questions = listOf(ClarifyQuestionUi(qid = "q0", question = "First?")),
+                            serverRequestId = "srq-1824-fail",
+                        ),
+                ),
+            )
+        val persisted = mutableListOf<ChatMessage>()
+        val delegate =
+            ChatClarifyDelegate(
+                uiState = uiState,
+                scope = scope,
+                ioDispatcher = dispatcher,
+                persistMessage = { msg, _ -> persisted.add(msg) },
+                wsClient = mockWsClient,
+            )
+
+        delegate.respondToClarifyBatch(mapOf("q0" to "yes"))
+        assertEquals(1, uiState.value.messages.size)
+        dispatcher.scheduler.advanceUntilIdle()
+
+        org.junit.Assert.assertTrue(uiState.value.messages.isEmpty())
+        org.junit.Assert.assertTrue(persisted.isEmpty())
+        assertEquals("srq-1824-fail", uiState.value.clarifyRequest?.serverRequestId)
+    }
+
+    @Test
+    fun clarify1824_answerEchoIsDroppedWhenTheRequestExpired() {
+        val mockWsClient = mockk<HermesWsClient>(relaxed = true)
+        every { mockWsClient.canonicalClarifyBatch } returns true
+        coEvery { mockWsClient.call(RpcMethods.CLARIFY_LOCK, any()) } returns
+            ClarifyLockResult(status = "expired", remaining = null)
+        val scope = TestScope(dispatcher)
+        val uiState =
+            MutableStateFlow(
+                ChatUiState(
+                    currentSessionId = "session-1",
+                    clarifyRequest =
+                        ClarifyUi(
+                            text = "",
+                            questions = listOf(ClarifyQuestionUi(qid = "q0", question = "First?")),
+                            serverRequestId = "srq-1824-expired",
+                        ),
+                ),
+            )
+        val persisted = mutableListOf<ChatMessage>()
+        val delegate =
+            ChatClarifyDelegate(
+                uiState = uiState,
+                scope = scope,
+                ioDispatcher = dispatcher,
+                persistMessage = { msg, _ -> persisted.add(msg) },
+                wsClient = mockWsClient,
+            )
+
+        delegate.respondToClarifyBatch(mapOf("q0" to "yes"))
+        dispatcher.scheduler.advanceUntilIdle()
+
+        org.junit.Assert.assertTrue(uiState.value.messages.isEmpty())
+        org.junit.Assert.assertTrue(persisted.isEmpty())
+        assertEquals("Clarify request expired", uiState.value.errorMessage)
+    }
+
+    @Test
     fun canonicalClarifyBatch_stopsWhenStatusExpired() {
         val mockWsClient = mockk<HermesWsClient>(relaxed = true)
         every { mockWsClient.canonicalClarifyBatch } returns true
@@ -747,8 +1049,9 @@ class ChatPromptProtocolTest {
         delegate.respondToClarifyBatch(mapOf("q0" to "ans0"))
         dispatcher.scheduler.advanceUntilIdle()
 
-        // Since scope changed, expired state update must NOT touch the new scope/state
-        assertEquals("srq-scope-err", uiState.value.clarifyRequest?.serverRequestId)
+        // The card cleared on submit (#1815). Since scope changed, the expired result must
+        // NOT touch the new scope/state: no error, and no card restored into it.
+        assertNull(uiState.value.clarifyRequest)
         assertNull(uiState.value.errorMessage)
     }
 

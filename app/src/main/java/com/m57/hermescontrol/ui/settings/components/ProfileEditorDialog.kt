@@ -4,12 +4,10 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.setValue
@@ -21,10 +19,12 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import com.m57.hermescontrol.R
 import com.m57.hermescontrol.ui.common.CustomHeadersButton
+import com.m57.hermescontrol.ui.common.rememberHttpGatewayConfirmation
+import com.m57.hermescontrol.ui.common.ExpressiveButton as Button
+import com.m57.hermescontrol.ui.common.ExpressiveTextButton as TextButton
 
 @Composable
 internal fun ProfileEditorDialog(
-    isEditing: Boolean,
     name: String,
     baseUrl: String,
     token: String,
@@ -36,16 +36,10 @@ internal fun ProfileEditorDialog(
     onDismiss: () -> Unit,
     onHeadersSaved: () -> Unit,
 ) {
-    val title =
-        if (isEditing) {
-            stringResource(R.string.settings_title_edit_profile)
-        } else {
-            stringResource(R.string.settings_title_add_profile)
-        }
-
+    val confirmHttp = rememberHttpGatewayConfirmation(baseUrl)
     com.m57.hermescontrol.applock.AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(title) },
+        title = { Text(stringResource(R.string.settings_title_edit_profile)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 OutlinedTextField(
@@ -73,25 +67,25 @@ internal fun ProfileEditorDialog(
                         style = MaterialTheme.typography.bodySmall,
                     )
                 }
-                if (isEditing) {
-                    OutlinedTextField(
-                        value = token,
-                        onValueChange = onTokenChange,
-                        label = { Text(stringResource(R.string.settings_field_token)) },
-                        singleLine = true,
-                        visualTransformation =
-                            if (token.isNotEmpty()) {
-                                PasswordVisualTransformation()
-                            } else {
-                                VisualTransformation.None
-                            },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+                // Masked/value-based TextField compatibility boundary; keep VisualTransformation.
+                @Suppress("DEPRECATION")
+                OutlinedTextField(
+                    value = token,
+                    onValueChange = onTokenChange,
+                    label = { Text(stringResource(R.string.settings_field_token)) },
+                    singleLine = true,
+                    visualTransformation =
+                        if (token.isNotEmpty()) {
+                            PasswordVisualTransformation()
+                        } else {
+                            VisualTransformation.None
+                        },
+                    modifier = Modifier.fillMaxWidth(),
+                )
             }
         },
         confirmButton = {
-            Button(onClick = onSave, enabled = name.isNotBlank() && error == null) {
+            Button(onClick = { confirmHttp(onSave) }, enabled = name.isNotBlank() && error == null) {
                 Text(stringResource(R.string.action_save))
             }
         },

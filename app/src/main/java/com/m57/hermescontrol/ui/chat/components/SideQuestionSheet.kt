@@ -25,12 +25,11 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
+import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +44,8 @@ import com.m57.hermescontrol.applock.ModalBottomSheet
 import com.m57.hermescontrol.ui.chat.BtwUiState
 import com.m57.hermescontrol.ui.chat.MarkdownText
 import com.m57.hermescontrol.ui.common.HermesTooltip
+import com.m57.hermescontrol.ui.common.ExpressiveIconButton as IconButton
+import com.m57.hermescontrol.ui.common.ExpressiveLinearProgressIndicator as LinearProgressIndicator
 
 /**
  * Bottom sheet displaying a context-aware side question and its answer (issue #1015, `/btw`).
@@ -57,7 +58,11 @@ fun SideQuestionSheet(
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val sheetState =
+        rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        )
     val context = LocalContext.current
 
     ModalBottomSheet(
@@ -73,7 +78,6 @@ fun SideQuestionSheet(
                     .padding(bottom = 24.dp)
                     .verticalScroll(rememberScrollState()),
         ) {
-            // Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -135,7 +139,6 @@ fun SideQuestionSheet(
                 Spacer(modifier = Modifier.height(12.dp))
             }
 
-            // Loading state
             if (state.isLoading) {
                 Column(
                     modifier =
@@ -147,8 +150,7 @@ fun SideQuestionSheet(
                     LinearProgressIndicator(
                         modifier =
                             Modifier
-                                .fillMaxWidth()
-                                .height(4.dp),
+                                .fillMaxWidth(),
                         color = MaterialTheme.colorScheme.primary,
                     )
                     Spacer(modifier = Modifier.height(12.dp))
@@ -160,7 +162,6 @@ fun SideQuestionSheet(
                 }
             }
 
-            // Error state
             if (!state.error.isNullOrBlank()) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),

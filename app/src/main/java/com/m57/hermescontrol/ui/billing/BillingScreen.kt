@@ -14,9 +14,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountBalanceWallet
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -32,12 +30,15 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.m57.hermescontrol.R
 import com.m57.hermescontrol.data.model.SubscriptionCurrent
 import com.m57.hermescontrol.data.model.SubscriptionStateResponse
+import com.m57.hermescontrol.data.model.SubscriptionTier
 import com.m57.hermescontrol.ui.common.ErrorState
 import com.m57.hermescontrol.ui.common.HermesScaffold
 import com.m57.hermescontrol.ui.common.LoadingState
 import com.m57.hermescontrol.ui.common.NavIcon
 import com.m57.hermescontrol.ui.common.listContentPadding
 import com.m57.hermescontrol.ui.common.listItemSpacing
+import com.m57.hermescontrol.ui.common.ExpressiveLinearProgressIndicator as LinearProgressIndicator
+import com.m57.hermescontrol.ui.common.ExpressiveOutlinedButton as OutlinedButton
 
 @Composable
 fun BillingScreen(
@@ -106,8 +107,8 @@ private fun BillingContent(
     ) {
         val sub = subscription
         if (sub != null && sub.logged_in == true && sub.current != null) {
-            item { PlanCard(sub.current) }
-            if (sub.can_change_plan == true) {
+            item { PlanCard(sub.current, sub.tiers) }
+            if (sub.can_change_plan == true && sub.current.isPaidPlan(sub.tiers)) {
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -173,7 +174,10 @@ private fun BillingContent(
 }
 
 @Composable
-private fun PlanCard(subscription: SubscriptionCurrent) {
+internal fun PlanCard(
+    subscription: SubscriptionCurrent,
+    tiers: List<SubscriptionTier>,
+) {
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant),
@@ -197,9 +201,10 @@ private fun PlanCard(subscription: SubscriptionCurrent) {
                     modifier = Modifier.padding(top = 4.dp),
                 )
             }
-            if (subscription.cycle_ends_at != null) {
+            val renewDate = subscription.renewDateLabel(tiers)
+            if (renewDate != null) {
                 Text(
-                    text = stringResource(R.string.billing_renews, subscription.cycle_ends_at),
+                    text = stringResource(R.string.billing_renews, renewDate),
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 4.dp),
@@ -274,9 +279,7 @@ private fun UsageBarRow(
                 modifier =
                     Modifier
                         .fillMaxWidth()
-                        .padding(top = 8.dp)
-                        .height(8.dp)
-                        .clip(RoundedCornerShape(4.dp)),
+                        .padding(top = 8.dp),
             )
         }
     }

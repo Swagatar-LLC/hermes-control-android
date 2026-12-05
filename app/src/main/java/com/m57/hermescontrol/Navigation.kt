@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.compose.foundation.background
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Box
@@ -28,7 +29,6 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerState
 import androidx.compose.material3.DrawerValue
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -89,12 +89,15 @@ import com.m57.hermescontrol.ui.settings.SettingsBehaviorPage
 import com.m57.hermescontrol.ui.settings.SettingsChatPage
 import com.m57.hermescontrol.ui.settings.SettingsConnectionPage
 import com.m57.hermescontrol.ui.settings.SettingsLanguagePage
+import com.m57.hermescontrol.ui.settings.SettingsNotificationsPage
+import com.m57.hermescontrol.ui.settings.SettingsSecurityPage
 import com.m57.hermescontrol.ui.settings.SettingsVaultPage
 import com.m57.hermescontrol.ui.settings.SettingsViewModel
 import com.m57.hermescontrol.ui.settings.components.KO_FI_URL
 import com.m57.hermescontrol.ui.toolsets.ToolsetDetailScreen
 import kotlinx.coroutines.launch
 import com.m57.hermescontrol.ui.authlogin.AuthLoginScreen as AuthLoginScreenContent
+import com.m57.hermescontrol.ui.common.ExpressiveFilledTonalButton as FilledTonalButton
 import com.m57.hermescontrol.ui.landing.LandingScreen as LandingScreenContent
 
 private fun appEntryProvider(
@@ -103,7 +106,14 @@ private fun appEntryProvider(
 ) = entryProvider {
     entry<LandingScreen> {
         // B7 (Jun 30 2026, kanban t_424): route landing screen buttons through navigateTo to prevent duplicate screens
+        val activity = LocalActivity.current
         LandingScreenContent(
+            appLanguage = AuthManager.getAppLanguage(),
+            onAppLanguageChange = { code ->
+                AuthManager.setAppLanguage(code)
+                // MainActivity applies the stored locale when it attaches its base context.
+                activity?.recreate()
+            },
             locked =
                 ProfileLock.state
                     .collectAsState()
@@ -125,6 +135,15 @@ private fun appEntryProvider(
             onBack = {
                 NavigationController.goBack()
             },
+        )
+        DisableDrawerGestures()
+    }
+
+    entry<AddGatewayScreen> {
+        AuthLoginScreenContent(
+            onConnected = { NavigationController.resetTo(ChatScreen) },
+            onBack = { NavigationController.goBack() },
+            addGateway = true,
         )
         DisableDrawerGestures()
     }
@@ -174,6 +193,17 @@ private fun appEntryProvider(
             viewModel = viewModel { SettingsViewModel() },
         )
     }
+    entry<SettingsNotifications> {
+        SettingsNotificationsPage(
+            onBack = { NavigationController.goBack() },
+            viewModel = viewModel { SettingsViewModel() },
+        )
+    }
+    entry<SettingsSecurity> {
+        SettingsSecurityPage(
+            onBack = { NavigationController.goBack() },
+        )
+    }
     entry<SettingsVault> {
         SettingsVaultPage(
             onBack = { NavigationController.goBack() },
@@ -199,6 +229,12 @@ private fun appEntryProvider(
         MemoryProviderDetailScreen(
             name = key.name,
             label = key.label,
+            onBack = { NavigationController.goBack() },
+        )
+    }
+
+    entry<HostedRoomsKey> {
+        com.m57.hermescontrol.ui.bots.group.HostedRoomsScreen(
             onBack = { NavigationController.goBack() },
         )
     }
@@ -236,6 +272,27 @@ fun MainNavigation(sessionId: String? = null) {
     LaunchedEffect(pendingNewChat, hasToken) {
         if (pendingNewChat?.fromTile == true) {
             NavigationController.navigateTo(if (hasToken) ChatScreen else AuthLoginScreen)
+        }
+    }
+
+    val pendingCronNotification = NavigationController.pendingCronNotification
+    LaunchedEffect(pendingCronNotification, hasToken) {
+        if (pendingCronNotification != null && hasToken) {
+            if (pendingCronNotification.target?.applySelection() != false) {
+                NavigationController.navigateTo(CronJobsScreen)
+            }
+            NavigationController.consumeCronNotification()
+        }
+    }
+
+    val pendingDetachedReply = NavigationController.pendingDetachedReply
+    LaunchedEffect(pendingDetachedReply, hasToken) {
+        if (pendingDetachedReply != null && hasToken) {
+            val owner = pendingDetachedReply.applySelection()
+            if (owner != null) {
+                NavigationController.openChatSessionFromShortcut(pendingDetachedReply.sessionId, owner)
+            }
+            NavigationController.consumeDetachedReplyNotification(pendingDetachedReply)
         }
     }
 
@@ -343,12 +400,15 @@ fun MainNavigation(sessionId: String? = null) {
             }
         }
 
-        WhatsNewNotice.release?.let { release ->
-            WhatsNewDialog(
-                tag = release.tagName,
-                releaseNotes = release.body,
-                onDismiss = { WhatsNewNotice.dismiss() },
-            )
+        if (!BuildConfig.PLAY_DISTRIBUTION) {
+            WhatsNewNotice.release?.let { release ->
+                WhatsNewDialog(
+                    tag = release.tagName,
+                    releaseNotes = release.body,
+                    releaseUrl = release.htmlUrl,
+                    onDismiss = { WhatsNewNotice.dismiss() },
+                )
+            }
         }
     }
 }
@@ -505,25 +565,27 @@ private fun NavigationDrawerBody(
             }
     }
 
-    Spacer(modifier = Modifier.height(8.dp))
-    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-    Spacer(modifier = Modifier.height(12.dp))
-    FilledTonalButton(
-        onClick = {
-            onItemClick()
-            runCatching {
-                context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(KO_FI_URL)))
-            }
-        },
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
-    ) {
-        Icon(
-            Icons.Filled.Favorite,
-            contentDescription = null,
-            modifier = Modifier.size(ButtonDefaults.IconSize),
-        )
-        Spacer(modifier = Modifier.width(ButtonDefaults.IconSpacing))
-        Text(stringResource(R.string.nav_drawer_support))
+    if (!BuildConfig.PLAY_DISTRIBUTION) {
+        Spacer(modifier = Modifier.height(8.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+        Spacer(modifier = Modifier.height(12.dp))
+        FilledTonalButton(
+            onClick = {
+                onItemClick()
+                runCatching {
+                    context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(KO_FI_URL)))
+                }
+            },
+            modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp),
+        ) {
+            Icon(
+                Icons.Filled.Favorite,
+                contentDescription = null,
+                modifier = Modifier.size(ButtonDefaults.IconSize),
+            )
+            Spacer(modifier = Modifier.width(ButtonDefaults.IconSpacing))
+            Text(stringResource(R.string.nav_drawer_support))
+        }
+        Spacer(modifier = Modifier.height(12.dp))
     }
-    Spacer(modifier = Modifier.height(12.dp))
 }

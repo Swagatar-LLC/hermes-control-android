@@ -1,7 +1,18 @@
 package com.m57.hermescontrol.data.ws
 
+import com.m57.hermescontrol.data.local.DataScope
+import com.m57.hermescontrol.data.ws.contract.ApprovalRespondParams
+import com.m57.hermescontrol.data.ws.contract.PromptSubmitParams
 import com.m57.hermescontrol.data.ws.contract.RpcMethod
+import com.m57.hermescontrol.data.ws.contract.RpcMethods
+import com.m57.hermescontrol.data.ws.contract.SessionArchiveParams
+import com.m57.hermescontrol.data.ws.contract.SessionBranchParams
+import com.m57.hermescontrol.data.ws.contract.SessionCorrectionParams
 import com.m57.hermescontrol.data.ws.contract.SessionEventsSinceResult
+import com.m57.hermescontrol.data.ws.contract.SessionInterruptParams
+import com.m57.hermescontrol.data.ws.contract.SessionWorkspaceMoveParams
+import com.m57.hermescontrol.notification.DetachedReplyAdmissions
+import com.m57.hermescontrol.notification.ReplyAdmissionKey
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -22,6 +33,7 @@ import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -62,6 +74,8 @@ class RpcChannelTest {
         val logParseFailureCallback: (Exception) -> Unit = {},
         decorateParams: (String, Map<String, Any>) -> Map<String, Any> = { _, p -> p },
         createSourceHost: () -> String = { "" },
+        detachedAdmissions: DetachedReplyAdmissions? = null,
+        detachedAdmissionOwner: () -> DataScope? = { null },
     ) {
         val sentRequests = mutableListOf<SentRequestRecord>()
         val sentFrames = mutableListOf<String>()
@@ -103,6 +117,8 @@ class RpcChannelTest {
                 logParseFailure = logParseFailureCallback,
                 decorateParams = decorateParams,
                 createSourceHost = createSourceHost,
+                detachedAdmissions = detachedAdmissions,
+                detachedAdmissionOwner = detachedAdmissionOwner,
             )
 
         data class SentRequestRecord(
@@ -111,6 +127,48 @@ class RpcChannelTest {
             val params: Map<String, Any>,
         )
     }
+
+    @Test
+    fun canonicalSubmitAckArmsOnlyTheExactPhoneTurn() =
+        runTest {
+            val admissions = DetachedReplyAdmissions()
+            val scope = DataScope("a", "https://a.test", "default", 1)
+            val gateway =
+                FakeGateway(
+                    backgroundScope,
+                    testJson,
+                    detachedAdmissions = admissions,
+                    detachedAdmissionOwner = { scope },
+                )
+            val tracker = ReplayTracker(this, { SessionEventsSinceResult() }, {})
+            gateway.channel.handleIncomingFrame(
+                """{"method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""",
+                tracker,
+            ) {}
+
+            fun ack(
+                id: String,
+                admission: String,
+            ) {
+                gateway.channel.handleIncomingFrame(
+                    """{"jsonrpc":"2.0","id":"$id","result":{"status":"started","admission_id":"$admission","ref":{"session_id":"s"}}}""",
+                    tracker,
+                ) {}
+            }
+
+            val unrelated = gateway.channel.createRequest(WsMethods.SESSION_LIST, emptyMap())
+            ack(unrelated.id, "desktop")
+            assertTrue(admissions.pending.value.isEmpty())
+
+            val submit = gateway.channel.createRequest(WsMethods.PROMPT_SUBMIT, mapOf("session_id" to "s"))
+            ack(submit.id, "mobile")
+            assertEquals(
+                ReplyAdmissionKey(scope, "s", "mobile"),
+                admissions.pending.value
+                    .single()
+                    .key,
+            )
+        }
 
     @Test
     fun nextIdProducesIncreasingNonBlankStrings() {
@@ -714,6 +772,226 @@ class RpcChannelTest {
             ) {}
             assertFalse(gateway.channel.sessionAuthority)
             assertFalse(gateway.channel.canonicalClarifyBatch)
+        }
+
+    @Test
+    fun promptSubmitIdentityIsMintedOnlyOnTheSessionAuthorityRoute() =
+        runTest {
+            val gateway = FakeGateway(this, testJson)
+            val tracker = ReplayTracker(this, { SessionEventsSinceResult() }, {})
+            val bare = PromptSubmitParams(sessionId = "s1", text = "hi")
+
+            fun encode(params: PromptSubmitParams) = gateway.channel.encodeParams(RpcMethods.PROMPT_SUBMIT, params)
+
+            assertFalse(encode(bare).containsKey("submission_id"))
+
+            gateway.channel.handleIncomingFrame(
+                """{"method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""",
+                tracker,
+            ) {}
+            val first = encode(bare)["submission_id"]?.jsonPrimitive?.content
+            val second = encode(bare)["submission_id"]?.jsonPrimitive?.content
+            assertTrue(!first.isNullOrEmpty() && !second.isNullOrEmpty())
+            assertTrue("each send gets its own id", first != second)
+            val explicit = PromptSubmitParams(sessionId = "s1", text = "hi", submissionId = "caller-send-42")
+            assertEquals("caller-send-42", encode(explicit)["submission_id"]?.jsonPrimitive?.content)
+            // Other methods never gain the key.
+            val other = gateway.channel.encodeParams(sampleMethod, SampleRequestParams("m"))
+            assertFalse(other.containsKey("submission_id"))
+        }
+
+    @Test
+    fun legacyPromptSubmitStripsExplicitSubmissionId() =
+        runTest {
+            val gateway = FakeGateway(this, testJson)
+            val explicit = PromptSubmitParams(sessionId = "s1", text = "hi", submissionId = "caller-send-42")
+            val encoded = gateway.channel.encodeParams(RpcMethods.PROMPT_SUBMIT, explicit)
+            assertFalse(encoded.containsKey("submission_id"))
+        }
+
+    @Test
+    fun authorityControlsCarryTheTurnsExecutionGeneration() =
+        runTest {
+            val gateway = FakeGateway(this, testJson)
+            val tracker = ReplayTracker(this, { SessionEventsSinceResult() }, {})
+
+            fun frame(text: String) = gateway.channel.handleIncomingFrame(text, tracker) {}
+
+            fun interrupt() = gateway.channel.encodeParams(RpcMethods.SESSION_INTERRUPT, SessionInterruptParams("s1"))
+
+            fun approve() =
+                gateway.channel.encodeParams(
+                    RpcMethods.APPROVAL_RESPOND,
+                    ApprovalRespondParams(sessionId = "s1", choice = "once", all = false, requestId = "p-1"),
+                )
+
+            // Legacy route: untouched.
+            assertEquals(setOf("session_id"), interrupt().keys)
+            assertEquals(setOf("session_id", "choice", "all", "request_id"), approve().keys)
+
+            frame("""{"method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""")
+            // No generation seen yet: nothing to add.
+            assertEquals(setOf("session_id"), interrupt().keys)
+
+            frame(
+                """{"method":"event","params":{"type":"session.info","session_id":"s1","seq":1,""" +
+                    """"payload":{"execution_generation":4}}}""",
+            )
+            frame(
+                """{"method":"event","params":{"type":"session.info","session_id":"s1","seq":2,""" +
+                    """"payload":{"execution_generation":2}}}""",
+            )
+            assertEquals(4, interrupt()["execution_generation"]?.jsonPrimitive?.int)
+            val steer =
+                gateway.channel.encodeParams(RpcMethods.SESSION_STEER, SessionCorrectionParams("s1", "go"))
+            assertEquals(setOf("session_id", "text", "execution_generation"), steer.keys)
+            val approval = approve()
+            assertEquals(setOf("session_id", "execution_generation", "prompt_id", "choice"), approval.keys)
+            assertEquals("p-1", approval["prompt_id"]?.jsonPrimitive?.content)
+            assertEquals(4, approval["execution_generation"]?.jsonPrimitive?.int)
+
+            // Another session's generation is not borrowed.
+            val other = gateway.channel.encodeParams(RpcMethods.SESSION_INTERRUPT, SessionInterruptParams("s2"))
+            assertEquals(setOf("session_id"), other.keys)
+            // A reconnect forgets every generation.
+            frame("""{"method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""")
+            assertEquals(setOf("session_id"), interrupt().keys)
+        }
+
+    @Test
+    fun authorityBranchUsesResumeSnapshotFencesWithoutSessionInfoEvent() =
+        runTest {
+            val gateway = FakeGateway(this, testJson)
+            val tracker = ReplayTracker(this, { SessionEventsSinceResult() }, {})
+            gateway.channel.handleIncomingFrame(
+                """{"method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""",
+                tracker,
+            ) {}
+            gateway.channel.handleIncomingFrame(
+                """{"id":"resume","result":{"session_id":"parent","revision":7,"execution_generation":3}}""",
+                tracker,
+            ) {}
+            val request =
+                gateway.channel.createRequest(
+                    WsMethods.SESSION_BRANCH,
+                    gateway.channel.encodeParams(RpcMethods.SESSION_BRANCH, SessionBranchParams("parent", "Child")),
+                )
+            assertEquals(WsMethods.SESSION_MUTATE, request.method)
+            assertEquals(JsonPrimitive(7), request.params["expected_revision"])
+            assertEquals(JsonPrimitive(3), request.params["expected_generation"])
+        }
+
+    @Test
+    fun authorityBranchRetainsFencesAndMapsReceiptForEventConsumers() =
+        runTest {
+            val gateway = FakeGateway(this, testJson)
+            val tracker = ReplayTracker(this, { SessionEventsSinceResult() }, {})
+            val events = mutableListOf<WsEvent>()
+
+            fun frame(text: String) = gateway.channel.handleIncomingFrame(text, tracker, events::add)
+
+            fun branch(method: RpcMethod<SessionBranchParams, JsonElement>) =
+                gateway.channel.createRequest(
+                    method.name,
+                    gateway.channel.encodeParams(
+                        method,
+                        SessionBranchParams("s1", "Child"),
+                    ),
+                )
+            frame("""{"method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""")
+            frame(
+                """{"method":"event","params":{"type":"session.info","session_id":"s1","seq":1,""" +
+                    """"payload":{"revision":7,"execution_generation":2}}}""",
+            )
+            val first = branch(RpcMethods.SESSION_BRANCH)
+            assertEquals(WsMethods.SESSION_MUTATE, first.method)
+            assertEquals(JsonPrimitive("branch"), first.params["operation"])
+            assertEquals(JsonPrimitive(7), first.params["expected_revision"])
+            assertEquals(JsonPrimitive(2), first.params["expected_generation"])
+            assertEquals(buildJsonObject { put("title", "Child") }, first.params["payload"])
+            assertEquals(first.params, branch(RpcMethods.SESSION_BRANCH).params)
+            frame(
+                """{"id":"${first.id}","result":{"session_id":"s1","operation":"branch","revision":8,""" +
+                    """"branched_session_id":"child-id","copied_messages":3}}""",
+            )
+            val result = (events.last() as WsEvent.RpcResult).result as Map<*, *>
+            assertEquals("child-id", result["session_id"])
+            assertEquals("child-id", result["stored_session_id"])
+            assertEquals("s1", result["parent_session_id"])
+            assertEquals("Child", result["title"])
+            assertEquals(3, (result["message_count"] as Number).toInt())
+            val next = branch(RpcMethods.SESSION_BRANCH)
+            assertNotEquals(first.params["request_id"], next.params["request_id"])
+            assertEquals(JsonPrimitive(8), next.params["expected_revision"])
+        }
+
+    @Test
+    fun authorityArchiveAndMoveAreRevisionFencedMutations() =
+        runTest {
+            val gateway = FakeGateway(this, testJson)
+            val tracker = ReplayTracker(this, { SessionEventsSinceResult() }, {})
+
+            fun frame(text: String) = gateway.channel.handleIncomingFrame(text, tracker) {}
+
+            fun <P, R> send(
+                method: String,
+                wire: RpcMethod<P, R>,
+                params: P,
+            ) = gateway.channel.createRequest(method, gateway.channel.encodeParams(wire, params))
+
+            fun archive() = send(WsMethods.SESSION_ARCHIVE, RpcMethods.SESSION_ARCHIVE, SessionArchiveParams("s1"))
+
+            fun move() =
+                send(
+                    WsMethods.SESSION_WORKSPACE_MOVE,
+                    RpcMethods.SESSION_WORKSPACE_MOVE,
+                    SessionWorkspaceMoveParams(sessionKey = "s1", cwd = "/work"),
+                )
+
+            fun JsonRpcRequest.param(key: String) = (params[key] as? JsonPrimitive)?.content
+
+            assertEquals(WsMethods.SESSION_ARCHIVE, archive().method)
+
+            frame("""{"method":"event","params":{"type":"gateway.ready","payload":{"session_authority":true}}}""")
+            // Fences not known yet: the call stays as sent.
+            assertEquals(WsMethods.SESSION_ARCHIVE, archive().method)
+
+            frame(
+                """{"method":"event","params":{"type":"session.info","session_id":"s1","seq":1,""" +
+                    """"payload":{"revision":7,"execution_generation":2}}}""",
+            )
+            val first = archive()
+            assertEquals(WsMethods.SESSION_MUTATE, first.method)
+            assertEquals(
+                setOf("session_id", "request_id", "expected_revision", "operation", "payload"),
+                first.params.keys,
+            )
+            assertEquals("archive", first.param("operation"))
+            assertEquals("7", first.param("expected_revision"))
+
+            // A lost reply: the retry re-sends the same request id.
+            assertEquals(first.param("request_id"), archive().param("request_id"))
+
+            val moved = move()
+            assertEquals(WsMethods.SESSION_MUTATE, moved.method)
+            assertEquals("workspace", moved.param("operation"))
+            assertEquals("2", moved.param("expected_generation"))
+            assertNotEquals(first.param("request_id"), moved.param("request_id"))
+
+            // Applied: its revision becomes the next fence and the request is spent.
+            frame("""{"id":"${first.id}","result":{"session_id":"s1","operation":"archive","revision":8}}""")
+            val next = archive()
+            assertNotEquals(first.param("request_id"), next.param("request_id"))
+            assertEquals("8", next.param("expected_revision"))
+
+            // A revision conflict wrote nothing: the refusal's revision is adopted by a fresh request.
+            frame(
+                """{"id":"${next.id}","error":{"code":4009,"message":"conflict",""" +
+                    """"data":{"reason":"revision_conflict","revision":11}}}""",
+            )
+            val after = archive()
+            assertNotEquals(next.param("request_id"), after.param("request_id"))
+            assertEquals("11", after.param("expected_revision"))
         }
 
     @Test

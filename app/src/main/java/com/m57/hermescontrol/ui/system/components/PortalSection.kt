@@ -16,12 +16,12 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.UriHandler
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
+import com.m57.hermescontrol.BuildConfig
 import com.m57.hermescontrol.R
 import com.m57.hermescontrol.theme.Spacing
 import com.m57.hermescontrol.ui.common.InfoRow
@@ -29,6 +29,7 @@ import com.m57.hermescontrol.ui.common.SectionHeader
 import com.m57.hermescontrol.ui.common.StatusBadge
 import com.m57.hermescontrol.ui.common.StatusBadgeType
 import com.m57.hermescontrol.ui.system.SystemUiState
+import com.m57.hermescontrol.ui.common.ExpressiveTextButton as TextButton
 
 fun LazyListScope.portalSection(
     state: SystemUiState,
@@ -80,19 +81,20 @@ fun LazyListScope.portalSection(
                         )
                     }
 
-                    // Manage subscription link
-                    portal.subscription_url?.let { url ->
-                        TextButton(
-                            onClick = { uriHandler.openUri(url) },
-                            modifier = Modifier.padding(top = spacing.xs),
-                        ) {
-                            Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.size(spacing.xs))
-                            Text(
-                                stringResource(R.string.system_portal_manage_subscription),
-                                maxLines = 1,
-                                softWrap = false,
-                            )
+                    if (!BuildConfig.PLAY_DISTRIBUTION) {
+                        portal.subscription_url?.let { url ->
+                            TextButton(
+                                onClick = { uriHandler.openUri(url) },
+                                modifier = Modifier.padding(top = spacing.xs),
+                            ) {
+                                Icon(Icons.Filled.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.size(spacing.xs))
+                                Text(
+                                    stringResource(R.string.system_portal_manage_subscription),
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                         }
                     }
 

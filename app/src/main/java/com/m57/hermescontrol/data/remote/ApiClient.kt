@@ -15,6 +15,8 @@ import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
 import java.util.concurrent.TimeUnit
 
+private const val CATALOG_INSTALL_TIMEOUT_MS = 300_000L
+
 /**
  * Provides a Retrofit-backed [HermesApiService].
  *
@@ -57,6 +59,12 @@ object ApiClient {
     fun createTempService(
         baseUrl: String,
         token: String,
+    ): HermesApiService = createTempService(baseUrl, token, OkHttpProvider.base)
+
+    internal fun createTempService(
+        baseUrl: String,
+        token: String,
+        client: OkHttpClient,
     ): HermesApiService {
         val endpoint = ServerEndpoint.parseForBuild(baseUrl)
         val tempAuthInterceptor =
@@ -75,9 +83,9 @@ object ApiClient {
             }
 
         val tempOkHttp =
-            OkHttpProvider
-                .base
+            client
                 .newBuilder()
+                .apply { interceptors().remove(OkHttpProvider.nativeSessionInterceptor) }
                 .addInterceptor(tempAuthInterceptor)
                 .build()
 
@@ -94,18 +102,33 @@ object ApiClient {
 
     /**
      * A flow-owned client whose endpoint, credentials and profile cannot follow a later selection (#1560).
-     * Captured cookies are read-only; a late OAuth response must not write into the newly selected cookie store.
+     * Its cookies are read-only and a captured native session can rotate but cannot become another login.
      */
     fun createScopedService(
         scope: DataScope,
         token: String?,
         cookies: List<Cookie>,
+        requestTimeoutMs: Long? = null,
+        authenticator: okhttp3.Authenticator = okhttp3.Authenticator.NONE,
     ): HermesApiService {
         val endpoint = ServerEndpoint.parseForBuild(scope.baseUrl)
         val capturedCookies = cookies.toList()
+        val nativeLineage =
+            NativeSessionStore
+                .getSession(
+                    scope.connectionProfileId,
+                    endpoint.baseUrl,
+                )?.lineage
+                .takeIf { token.isNullOrBlank() }
         val client =
             OkHttpProvider.base
                 .newBuilder()
+                .apply {
+                    if (requestTimeoutMs != null) {
+                        readTimeout(requestTimeoutMs, TimeUnit.MILLISECONDS)
+                        callTimeout(requestTimeoutMs, TimeUnit.MILLISECONDS)
+                    }
+                }.apply { interceptors().remove(OkHttpProvider.nativeSessionInterceptor) }
                 .cookieJar(
                     object : CookieJar {
                         override fun loadForRequest(url: HttpUrl): List<Cookie> =
@@ -132,10 +155,15 @@ object ApiClient {
                         } else {
                             request.url
                         }
-                    val builder = request.newBuilder().url(url)
+                    val builder = request.newBuilder().url(url).tag(DataScope::class.java, scope)
+                    builder.tag(
+                        NativeRequestOwner::class.java,
+                        NativeRequestOwner(scope, nativeLineage),
+                    )
                     if (!token.isNullOrBlank()) builder.header("Authorization", "Bearer $token")
                     chain.proceed(builder.build())
-                }.authenticator(okhttp3.Authenticator.NONE)
+                }.addInterceptor(OkHttpProvider.nativeSessionInterceptor)
+                .authenticator(authenticator)
                 .followRedirects(false)
                 .followSslRedirects(false)
                 .build()
@@ -147,6 +175,12 @@ object ApiClient {
             .build()
             .create(HermesApiService::class.java)
     }
+
+    /**
+     * Catalog platform installs clone a plugin and resolve dependencies on the gateway
+     * (desktop uses 300s). The shared 30s client would abort a successful install.
+     */
+    fun messagingCatalogApi(): HermesApiService = transcriptionService(CATALOG_INSTALL_TIMEOUT_MS)
 
     /**
      * Dedicated [HermesApiService] for the blocking voice-note transcription
@@ -203,6 +237,10 @@ object ApiClient {
         Interceptor { chain ->
             // #1552: recovery uses the generation which sent this request, not a later profile selection.
             val scope = AuthManager.currentDataScope()
+            val expectedScope = chain.request().tag(DataScope::class.java)
+            if (expectedScope != null && expectedScope != scope) {
+                throw java.io.IOException("Request no longer belongs to the selected data scope")
+            }
             val request =
                 chain
                     .request()

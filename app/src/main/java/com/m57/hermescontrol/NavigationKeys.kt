@@ -7,6 +7,8 @@ import kotlinx.serialization.Serializable
 
 @Serializable data object AuthLoginScreen : NavKey
 
+@Serializable data object AddGatewayScreen : NavKey
+
 @Serializable data object ChatScreen : NavKey
 
 @Serializable data object SettingsScreen : NavKey
@@ -24,6 +26,8 @@ import kotlinx.serialization.Serializable
 @Serializable data object ProfilesScreen : NavKey
 
 @Serializable data object BotsScreen : NavKey
+
+@Serializable data object HostedRoomsKey : NavKey
 
 @Serializable data class GroupChatKey(
     val groupName: String,
@@ -93,6 +97,10 @@ import kotlinx.serialization.Serializable
 @Serializable data object SettingsChat : NavKey
 
 @Serializable data object SettingsBehavior : NavKey
+
+@Serializable data object SettingsNotifications : NavKey
+
+@Serializable data object SettingsSecurity : NavKey
 
 @Serializable data object SettingsVault : NavKey
 

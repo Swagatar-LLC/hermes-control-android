@@ -30,9 +30,21 @@ object WsMethods {
     /** Lifetime usage snapshot (calls, token totals, compression count). */
     const val SESSION_USAGE = "session.usage"
 
+    /** Canonical (session-authority) name of the same counters, with `*_tokens` field names. */
+    const val SESSION_STATS = "session.stats"
+
+    /** Account balance/usage blocks for the provider route used by this session. */
+    const val SESSION_ACCOUNT_USAGE = "session.account_usage"
+
+    /** Canonical (session-authority) revision-fenced session edit: archive, workspace move, ... */
+    const val SESSION_MUTATE = "session.mutate"
+
     /** Re-home a stored session into another workspace folder (replaces cwd + git identity). */
     const val SESSION_WORKSPACE_MOVE = "session.workspace.move"
     const val SESSION_EXPORT = "session.export"
+
+    /** Set/clear `archived` on a session and its lineage; messages are kept. */
+    const val SESSION_ARCHIVE = "session.archive"
     const val PROFILES_CONFIGURE = "profiles.configure"
     const val PROFILES_LIST = "profiles.list"
     const val MODEL_OPTIONS = "model.options"
@@ -101,6 +113,7 @@ object WsMethods {
      */
     const val GATEWAY_PING = "gateway.ping"
     const val CLIENT_CAPABILITIES = "client.capabilities"
+    const val CLIENT_ACTIVITY = "client.activity"
 
     // ── Commands catalog ──────────────────────────────────────────────────
     const val COMMANDS_CATALOG = "commands.catalog"
@@ -113,6 +126,9 @@ object WsMethods {
 
     /** Upload image bytes (base64) from a remote client. */
     const val IMAGE_ATTACH_BYTES = "image.attach_bytes"
+
+    /** Attach an image already on the gateway (staged over HTTP when too large for a frame). */
+    const val IMAGE_ATTACH = "image.attach"
 
     /** Stage a non-image file (data URL) for agent access. */
     const val FILE_ATTACH = "file.attach"
@@ -160,6 +176,11 @@ object WsMethods {
     const val CONNECTORS_POLICY_GET = "connectors.policy.get"
     const val CONNECTORS_POLICY_SET = "connectors.policy.set"
 
+    // ── MCP runtime status (issue #419) ───────────────────────────────────
+
+    /** Cached runtime state per configured server; never connects or probes. */
+    const val MCP_SERVERS_STATUS = "mcp.servers.status"
+
     // ── Plugins ───────────────────────────────────────────────────────────
     const val PLUGINS_MANAGE = "plugins.manage"
 
@@ -185,6 +206,16 @@ object WsMethods {
 
     /** Usage bars (token/cost breakdown the legacy credits block rendered). */
     const val USAGE_BARS = "usage.bars"
+
+    // ── Hosted Rooms (issue #416) ───────────────────────────────────────
+    const val GROUPS_CAPABILITIES = "groups.capabilities"
+    const val GROUPS_LIST = "groups.list"
+    const val GROUPS_STATE = "groups.state"
+    const val GROUPS_LOG = "groups.log"
+    const val GROUPS_SEND = "groups.send"
+    const val GROUPS_STOP = "groups.stop"
+    const val GROUPS_RETRY = "groups.retry"
+    const val GROUPS_APPROVE = "groups.approve"
 
     // ── Profile-scoped method set ────────────────────────────────────────
     // Methods that the TUI gateway resolves against the per-profile
@@ -226,6 +257,7 @@ object WsMethods {
             SESSION_STATUS, // session.status
             SESSION_WORKSPACE_MOVE, // methods_session.py: _profile_home(params) + _profile_db(params, writer=True)
             SESSION_EXPORT,
+            SESSION_ARCHIVE, // methods_session.py: _profile_db(params, writer=True)
             // session.most_recent uses _profile_db(params) too, but
             // mobile doesn't call it; documented for completeness.
             // Category (a): @_profile_scoped decorator
@@ -246,6 +278,7 @@ object WsMethods {
             PROJECTS_DISCOVER_REPOS,
             PLUGINS_MANAGE, // methods_tools.py: @_scoped_rpc
             SUBAGENT_ROSTER, // methods_subagents.py: _profile_db(scope) limits rows to the profile's state.db
+            MCP_SERVERS_STATUS, // methods_tools.py: @_scoped_rpc("status") — profile-scoped runtime rows (#419)
             "pet.info", // line 1253
             "pet.info.meta", // line 1279
             "pet.cells", // line 1302
@@ -257,5 +290,49 @@ object WsMethods {
             "pet.thumb", // line 1612
             "pet.disable", // line 1647
             "pet.scale", // line 1661
+            // Methods bound to a session, process or request. The multi-profile gateway
+            // (gateway/session_controls.py) routes a call by `params.profile`; without it the
+            // session is looked up in the profile of the WS ticket and may not be found.
+            // For its own home the gateway drops `profile` only for the methods in its
+            // `_PROFILE_IMPLICIT` set (for example prompt.submit, session.stats, session.mutate,
+            // clarify.respond); every other method here declares `profile` in its params.
+            // Decoration keys on the method the caller sent: session.usage is renamed to
+            // session.stats after it, and an edit's session.mutate body is built before it.
+            SESSION_INTERRUPT,
+            SESSION_REDIRECT,
+            SESSION_STEER,
+            SESSION_TITLE,
+            SESSION_BRANCH,
+            SESSION_BRANCH_WHOLE,
+            SESSION_COMPRESS,
+            SESSION_EVENTS_SINCE,
+            SESSION_CONTEXT_BREAKDOWN,
+            SESSION_USAGE,
+            SESSION_STATS,
+            SESSION_ACCOUNT_USAGE,
+            SESSION_MUTATE,
+            SESSION_ACTIVE_LIST,
+            PROMPT_SUBMIT,
+            PROMPT_CANCEL,
+            PROMPT_RECEIPT,
+            PROMPT_BTW,
+            CLARIFY_RESPOND,
+            CLARIFY_LOCK,
+            APPROVAL_RESPOND,
+            APPROVAL_RECEIVED,
+            APPROVAL_PENDING,
+            COMMAND_DISPATCH,
+            SLASH_EXEC,
+            IMAGE_ATTACH_BYTES,
+            FILE_ATTACH,
+            PROCESS_LIST,
+            PROCESS_KILL,
+            PROCESS_STOP,
+            SUBAGENT_LIST,
+            SUBAGENT_TAIL,
+            SUBAGENT_INTERRUPT,
+            SUBAGENT_STEER,
+            CONNECTORS_LIST,
+            CONNECTORS_CONNECT,
         )
 }

@@ -58,6 +58,7 @@
     <string name="empty_action_explore">Explore Skills or Cron jobs</string>
     <string name="empty_action_clear_search">Clear search</string>
     <string name="common_cancel">Cancel</string>
+    <string name="common_close">Close</string>
     <string name="content_desc_clear_search">Clear search</string>
 
     <!-- General Errors -->
@@ -79,6 +80,15 @@
     <string name="nav_drawer_subtitle">AI Agent Control</string>
     <string name="nav_drawer_support">Support the project</string>
     <string name="whats_new_title">What\'s new in %1$s</string>
+    <string name="whats_new_section_features">New</string>
+    <string name="whats_new_section_improvements">Improvements</string>
+    <string name="whats_new_section_fixes">Fixes</string>
+    <string name="whats_new_thanks">Thanks to %1$s</string>
+    <string name="whats_new_full_release_notes">Full release notes</string>
+    <plurals name="whats_new_internal_changes">
+        <item quantity="one">%d internal change</item>
+        <item quantity="other">%d internal changes</item>
+    </plurals>
     <string name="nav_drawer_section_converse">Converse</string>
     <string name="nav_drawer_section_automate">Automate</string>
     <string name="nav_drawer_section_configure">Configure</string>
@@ -93,7 +103,6 @@
     <string name="screen_account_connectors">Connectors</string>
     <string name="screen_profiles">Profiles</string>
     <string name="screen_bots">Bots</string>
-    <string name="bots_active_now">Active Now</string>
     <string name="bots_empty_title">No Bots Found</string>
     <string name="bots_empty_description">Create an agent profile to start using Bot Mode.</string>
     <string name="bots_search_placeholder">Search bots…</string>
@@ -256,11 +265,17 @@
     <string name="notif_channel_chat_desc">Alerts for new replies from Hermes</string>
     <string name="notif_session_complete">Session finished: %1$s</string>
     <string name="notif_session_failed">Session failed: %1$s</string>
+    <string name="notif_cron_completed">Cron job finished</string>
+    <string name="notif_cron_failed">Cron job failed</string>
+    <string name="notif_cron_delivery_failed">Cron job finished, but delivery failed</string>
     <string name="action_reply">Reply</string>
 
     <!-- Chat Screen & Bubble -->
     <string name="chat_action_search">Search</string>
     <string name="chat_action_export">Export chat</string>
+    <string name="chat_action_archive">Archive chat</string>
+    <string name="chat_archived">Chat archived</string>
+    <string name="chat_archive_failed">Could not archive chat: %1$s</string>
     <string name="chat_export_title">Export chat transcript</string>
     <string name="chat_export_failed">Could not export chat: %1$s</string>
     <string name="chat_export_share_chooser">Share chat transcript</string>
@@ -329,6 +344,7 @@
     <string name="chat_tool_exit_code">Exit Code: %1$d</string>
     <string name="chat_tool_output_omitted">%1$d characters omitted from process output</string>
     <string name="chat_tool_fallback">Tool</string>
+    <string name="chat_tool_output_risk">Risky tool output</string>
     <string name="chat_tool_show_raw">Show Raw JSON</string>
     <string name="chat_tool_show_parsed">Show Parsed Output</string>
     <string name="chat_tool_format_json">Format JSON</string>
@@ -339,6 +355,7 @@
     <string name="content_desc_copied">Copied</string>
     <string name="content_desc_speak">Read aloud</string>
     <string name="content_desc_stop_speaking">Stop speaking</string>
+    <string name="tts_preparing">Generating audio</string>
     <string name="tts_error_synthesis">Could not synthesize the message audio</string>
     <string name="content_desc_edit">Edit</string>
     <string name="chat_msg_tokens">%1$s tok</string>
@@ -370,12 +387,21 @@
     <string name="settings_keep_connected_in_background_title">Stay connected in background</string>
     <string name="settings_keep_connected_in_background_desc">Keep Hermes connected while using other apps. Shows an ongoing notification and may use more battery.</string>
     <string name="settings_notify_session_completions_title">Notify when a session completes</string>
-    <string name="settings_notify_session_completions_desc">Alert when any Hermes session finishes while the app is in the background. Keeps Hermes connected in the background (ongoing notification, extra battery use) so finished sessions can alert you.</string>
+    <string name="settings_notify_session_completions_desc">Alert when a non-cron session finishes in the background. Missed replies can recover on reconnect if the gateway supports receipts. Nothing arrives in real time after Android force-stops Hermes.</string>
+    <string name="settings_notify_cron_completions_title">Notify when a cron job completes</string>
+    <string name="settings_notify_cron_completions_desc">Alert for the latest observed run of each job. Runs between checks may be missed. Keeps Hermes connected in the background.</string>
+    <string name="settings_notify_cron_across_connections_title">Include other gateways</string>
+    <string name="settings_notify_cron_across_connections_desc">Check the default agent on other signed-in gateways while Hermes Mobile is in the background.</string>
     <string name="settings_sec_behavior">Behavior</string>
     <string name="settings_item_auto_reconnect">Auto-Reconnect</string>
     <string name="settings_desc_auto_reconnect">Automatically reconnect on disconnect</string>
+    <string name="settings_notification_android_blocked">Android is blocking Hermes Mobile notifications.</string>
+    <string name="settings_notification_channel_blocked">The Hermes alerts channel is turned off in Android.</string>
+    <string name="settings_notification_open_android">Open Android notification settings</string>
+    <string name="settings_notification_kanban_needs_connection">Background Kanban alerts need Stay connected in background or another alert that keeps the connection open.</string>
+    <string name="settings_notification_gateway_disconnected">Gateway disconnected. Alerts that require a live connection may not arrive until Hermes reconnects.</string>
     <string name="settings_notify_kanban_alerts_title">Kanban alerts</string>
-    <string name="settings_notify_kanban_alerts_desc">Show notifications when Kanban tasks finish or need attention</string>
+    <string name="settings_notify_kanban_alerts_desc">Alert when tasks finish or need attention on up to %1$d active boards. Catch-up needs a gateway that reports a board event cursor.</string>
     <string name="settings_item_restore_session">Restore Last Session</string>
     <string name="settings_desc_restore_session">Reopen the most recent chat session on startup</string>
     <string name="settings_sec_appearance">Appearance</string>
@@ -407,12 +433,15 @@
     <string name="settings_font_scale_large">Large (1.15×)</string>
     <string name="settings_font_scale_xlarge">Extra Large (1.3×)</string>
     <string name="settings_font_scale_huge">Huge (1.5×)</string>
+    <string name="settings_item_chat_pinch_zoom">Pinch to zoom</string>
+    <string name="settings_desc_chat_pinch_zoom">Two-finger pinch the chat to step through text sizes</string>
     <string name="settings_chat_preview_title">Preview</string>
     <string name="settings_chat_preview_user">Can you adjust the chat text size?</string>
     <string name="settings_chat_preview_agent">Done! You can customize the font scale right here.</string>
     <string name="settings_action_test_connection">Test Connection</string>
     <string name="settings_sec_about">About</string>
     <string name="settings_sec_language">Language</string>
+    <string name="settings_privacy_policy">Privacy policy</string>
     <string name="settings_about_app_name">Hermes Mobile</string>
     <string name="settings_about_version">Version</string>
     <string name="settings_about_build">Build</string>
@@ -509,6 +538,9 @@
     <string name="connect_placeholder_token">API token</string>
     <string name="connect_server_url_label">Server URL</string>
     <string name="connect_placeholder_server_url">https://host:9119/ or http://127.0.0.1:9119/</string>
+    <string name="connect_http_confirm_title">Use unencrypted HTTP?</string>
+    <string name="connect_http_confirm_body">%1$s does not use encryption. Anyone who can see this connection can read your credentials and messages. Use HTTPS or an SSH tunnel unless you trust this network.</string>
+    <string name="connect_http_confirm_action">Allow HTTP for this gateway</string>
     <string name="connect_error_url_invalid">Enter a valid server URL (https:// or http://)</string>
     <string name="connect_error_lan_permission_denied">Local network access denied. Grant the Local network permission in Settings, or connect to a remote gateway URL instead.</string>
     <string name="action_connect">Connect</string>
@@ -534,13 +566,23 @@
     <string name="kanban_complete_summary_label">Completion summary</string>
     <string name="kanban_complete_summary_hint">Stored as the task result</string>
     <string name="kanban_live">Live</string>
-    <string name="kanban_offline">Offline</string>
+    <string name="kanban_connecting">Connecting</string>
+    <string name="kanban_reconnecting">Reconnecting</string>
+    <string name="kanban_updates_manual">Manual refresh</string>
     <string name="kanban_no_tasks">No tasks</string>
     <string name="kanban_priority">Priority</string>
     <string name="kanban_priority_normal">0 (Normal)</string>
     <string name="kanban_priority_med">1 (Med)</string>
     <string name="kanban_priority_high">2 (High)</string>
     <string name="kanban_priority_urgent">3 (Urgent)</string>
+    <string name="kanban_column_triage">Triage</string>
+    <string name="kanban_column_todo">Todo</string>
+    <string name="kanban_column_scheduled">Scheduled</string>
+    <string name="kanban_column_ready">Ready</string>
+    <string name="kanban_column_running">Running</string>
+    <string name="kanban_column_blocked">Blocked</string>
+    <string name="kanban_column_review">Review</string>
+    <string name="kanban_column_done">Done</string>
     <string name="kanban_assignee">Assignee</string>
     <string name="kanban_assignee_default_suffix">%1$s (Default)</string>
     <string name="kanban_assignee_unassigned">Default (Unassigned)</string>
@@ -1307,6 +1349,9 @@
     <string name="mcp_servers_status_needs_auth">Needs Auth</string>
     <string name="mcp_servers_status_error">Error</string>
     <string name="mcp_servers_status_testing">Testing…</string>
+    <string name="mcp_servers_status_connecting">Connecting…</string>
+    <string name="mcp_servers_status_disconnected">Disconnected</string>
+    <string name="mcp_servers_status_not_connected">Not connected</string>
     <string name="mcp_servers_add_server">Add server</string>
     <string name="mcp_servers_add_http">HTTP URL</string>
     <string name="mcp_servers_empty_title">No MCP servers</string>
@@ -1420,7 +1465,10 @@
     <string name="cron_status_blocked_config">Blocked (config)</string>
     <string name="cron_status_no_change">No change</string>
     <string name="cron_edit_hint_schedule">e.g. 0 9 * * * or every 2h</string>
-    <string name="cron_edit_hint_deliver">e.g. origin, local, all, or telegram:chat_id</string>
+    <string name="cron_edit_hint_deliver">origin, local, or a connected platform</string>
+    <string name="cron_edit_support_schedule">Cron (0 9 * * *) or interval (every 30m)</string>
+    <string name="cron_edit_error_schedule_required">Schedule is required</string>
+    <string name="cron_edit_error_prompt_required">Add a prompt, skill, or script</string>
     <string name="cron_edit_hint_time">HH:MM</string>
     <string name="cron_edit_hint_skills">One per line</string>
     <string name="cron_edit_action_save">Save</string>
@@ -1512,8 +1560,19 @@
     <string name="channels_action_test">Test</string>
     <string name="channels_action_restart_now">Restart now</string>
     <string name="channels_restart_banner">Changes saved. Restart the gateway for them to take effect.</string>
+    <string name="channels_available_title">Available platforms</string>
+    <string name="channels_available_install">Install</string>
+    <string name="channels_installing">Installing</string>
+    <string name="channels_badge_official">Official</string>
+    <string name="channels_badge_verified">Verified</string>
+    <string name="channels_state_connecting">Connecting</string>
+    <string name="channels_state_needs_setup">Needs setup</string>
     <string name="channels_ingress_url">Ingress URL</string>
     <string name="channels_copy_ingress_url">Copy ingress URL</string>
+    <string name="channels_relay_via">Via Team Gateway</string>
+    <string name="channels_relay_managed">Managed by Team Gateway</string>
+    <string name="channels_relay_shared_bot">Team Gateway</string>
+    <string name="channels_relay_managed_note">Team Gateway carries messaging on this deployment, so the gateway turns the direct %1$s connection off at every start. To run it alongside the relay, set GATEWAY_RELAY_ALLOW_DIRECT_PLATFORMS=true in the gateway\'s environment (a direct connection keeps the instance from scaling to zero and can deliver messages twice).</string>
 
     <!-- Pairing Screen -->
     <string name="pairing_sec_pending">Pending Approvals</string>
@@ -1534,6 +1593,26 @@
 
     <!-- Auth Login Screen -->
     <string name="auth_login_title">Auth Login</string>
+    <string name="add_gateway_title">Add Gateway</string>
+    <string name="auth_add_gateway_url_label">Dashboard URL</string>
+    <string name="auth_add_gateway_url_hint">Include https:// or http://.</string>
+    <string name="auth_add_gateway_checking">Checking gateway…</string>
+    <string name="auth_add_gateway_preparing">Preparing connection…</string>
+    <string name="auth_add_gateway_signing_in">Signing in…</string>
+    <string name="auth_add_gateway_browser_handoff">Use your browser to sign in, then return here.</string>
+    <string name="auth_add_gateway_browser_waiting">Waiting for browser sign-in…</string>
+    <string name="auth_add_gateway_cancel_sign_in">Cancel sign-in</string>
+    <string name="auth_add_gateway_options_summary">Custom headers and SSH tunnel</string>
+    <string name="auth_add_gateway_options_url_required">Enter a dashboard URL to configure these options.</string>
+    <string name="auth_add_gateway_options_expanded">Expanded</string>
+    <string name="auth_add_gateway_options_collapsed">Collapsed</string>
+    <string name="auth_add_gateway_show_password">Show password</string>
+    <string name="auth_add_gateway_hide_password">Hide password</string>
+    <string name="auth_add_gateway_connection_options">Connection options</string>
+    <string name="auth_add_gateway_action_continue">Check gateway</string>
+    <string name="auth_add_gateway_action_sign_in">Sign in</string>
+    <string name="add_gateway_selection_changed">The active gateway changed or sign-in was locked. Go back and try again.</string>
+    <string name="add_gateway_transport_in_use">These connection options are shared with the active gateway. Change them in Connections.</string>
     <string name="auth_login_desc">Connect to your Hermes dashboard</string>
     <string name="auth_login_base_url_label">Server URL</string>
     <string name="auth_login_token_label">Session Token</string>
@@ -1549,6 +1628,9 @@
     <string name="auth_login_action_browser">Sign in with %1$s</string>
     <string name="auth_login_browser_desc">This dashboard signs in with %1$s. A browser tab opens for the sign-in, then returns here.</string>
     <string name="auth_login_browser_waiting">Finish signing in in the browser, then return to Hermes Mobile…</string>
+    <string name="login_keepalive_channel">Sign-in</string>
+    <string name="login_keepalive_title">Signing in…</string>
+    <string name="login_keepalive_text">Finish signing in in the browser, then return to Hermes Mobile.</string>
     <string name="auth_login_error_browser_unsupported">This dashboard is too old for browser sign-in. Update Hermes Agent on the server.</string>
     <string name="auth_login_error_browser_no_browser">No browser available to open the sign-in page.</string>
     <string name="auth_login_error_browser_denied">Sign-in was not completed (%1$s).</string>
@@ -1556,6 +1638,11 @@
     <string name="auth_login_error_browser_bad_response">The dashboard returned an unexpected sign-in response.</string>
     <string name="auth_login_existing_profiles_title">Use existing logged-in profile:</string>
     <string name="auth_login_use_profile">Enter as %1$s</string>
+    <string name="auth_login_setup_guide_title">How to set up the Hermes dashboard</string>
+    <string name="auth_login_setup_step_start">On the computer that runs Hermes, run this command. The first time, choose Username &amp; password, then pick yours.</string>
+    <string name="auth_login_setup_step_connect_play">Use HTTPS or an SSH tunnel when possible. To use HTTP on a trusted network, enter the full http:// dashboard URL and confirm before connecting.</string>
+    <string name="auth_login_setup_step_connect">Back in this app, type the computer\'s IP address and port 9119 in the Server URL field, for example %1$s. Then enter the username and password from step&#160;1 here to sign in.</string>
+    <string name="auth_login_setup_full_guide">Full setup guide</string>
 
     <!-- Landing Screen -->
     <string name="landing_title">Hermes Mobile</string>
@@ -1586,6 +1673,10 @@
     <string name="action_close">Close</string>
     <string name="action_remove">Remove</string>
 
+    <!-- Google Play closed testing notice (non-Play builds) -->
+    <string name="play_testing_notice_text">Help test Hermes Mobile on Google Play</string>
+    <string name="play_testing_notice_action">Join</string>
+
     <!-- Update notice banner (issue #890) -->
     <string name="update_notice_banner_text">Hermes Mobile %1$s is available</string>
     <string name="update_notice_banner_action">Update</string>
@@ -1603,6 +1694,7 @@
     <string name="analytics_empty_title">No analytics yet</string>
     <string name="analytics_empty_desc">Usage stats will appear here once the agent has been active.</string>
     <string name="analytics_days">%1$d days</string>
+    <string name="analytics_days_short">%1$dd</string>
     <string name="analytics_estimated_cost">Est. cost</string>
     <string name="analytics_sessions">Sessions</string>
     <string name="analytics_api_calls">API calls</string>
@@ -1613,6 +1705,54 @@
     <string name="reasoning_copied">Copied</string>
     <string name="reasoning_show_full">Show full</string>
     <string name="reasoning_show_less">Show less</string>
+    <string name="analytics_daily_details">Daily breakdown</string>
+    <string name="analytics_recorded_dates">%1$d dates with records</string>
+    <string name="analytics_details_expanded">Expanded</string>
+    <string name="analytics_details_collapsed">Collapsed</string>
+    <string name="analytics_auxiliary_usage">Background task usage</string>
+    <string name="analytics_auxiliary_note">Compression, titles, and other auxiliary work</string>
+    <string name="analytics_aux_by_model">Background tasks by model (all providers)</string>
+    <string name="analytics_aux_models">Models: %1$s</string>
+    <string name="analytics_aux_unknown">Unnamed task</string>
+    <string name="analytics_calls_count">API calls: %1$d</string>
+    <string name="analytics_last_used">Last used: %1$s</string>
+    <string name="analytics_model_tool_calls">Tool calls: %1$d</string>
+    <string name="analytics_model_avg_tokens">Avg. tokens per session: %1$s</string>
+    <string name="analytics_recorded_actual_cost">Recorded actual cost: %1$s</string>
+    <string name="analytics_model_capabilities">Model capabilities</string>
+    <string name="analytics_model_family">Family: %1$s</string>
+    <string name="analytics_context_window">Context window</string>
+    <string name="analytics_max_output">Max output tokens</string>
+    <string name="analytics_model_vision">Vision</string>
+    <string name="analytics_capability_supported">%1$s: supported</string>
+    <string name="analytics_capability_unsupported">%1$s: not supported</string>
+    <string name="analytics_tab_overview">Overview</string>
+    <string name="analytics_metric_unavailable">Not recorded</string>
+    <string name="analytics_models_count">Models recorded: %1$d</string>
+    <string name="analytics_tools_count">Tools: %1$d · Listed calls: %2$d</string>
+    <string name="analytics_model_cache">%1$s cache read tokens</string>
+    <string name="analytics_model_reasoning">%1$s reasoning tokens</string>
+    <string name="analytics_skill_totals">Skill activity</string>
+    <string name="analytics_skills_used">Distinct skills</string>
+    <string name="analytics_skill_actions">Actions</string>
+    <string name="analytics_skill_views_edits">Views: %1$d · Manage actions: %2$d</string>
+    <string name="analytics_tab_models">Models</string>
+    <string name="analytics_tab_skills">Skills</string>
+    <string name="analytics_tab_tools">Tools</string>
+    <string name="analytics_recorded_tokens">Tokens</string>
+    <string name="analytics_active_days_label">Active days</string>
+    <string name="analytics_usage_counts">%1$d sessions · %2$d API calls</string>
+    <string name="analytics_daily_tokens">Daily token usage</string>
+    <string name="analytics_daily_peak">Peak: %1$s on %2$s</string>
+    <string name="analytics_active_days">Active days: %1$d (at least one recorded API call)</string>
+    <string name="analytics_local_tokens_total">%1$s tokens</string>
+    <string name="analytics_local_estimate_note">Local estimates may miss calls. Not a bill.</string>
+    <string name="analytics_recorded_cost">Estimated cost: %1$s</string>
+    <string name="analytics_cost_unavailable">Cost not recorded</string>
+    <string name="analytics_usage_unavailable">Usage analytics couldn’t load.</string>
+    <string name="analytics_usage_stale">Usage couldn’t refresh. Showing the last successful result for this range.</string>
+    <string name="analytics_models_unavailable">Detailed model analytics couldn’t load.</string>
+    <string name="analytics_models_stale">Model analytics couldn’t refresh. Showing the last successful result for this range.</string>
     <string name="analytics_daily_cost">Daily estimated cost</string>
     <string name="analytics_loading_usage">Loading usage analytics…</string>
     <string name="analytics_no_cost_data">No cost recorded in this period.</string>
@@ -1626,6 +1766,18 @@
     <string name="image_viewer_close">Close</string>
     <string name="image_viewer_save">Save to device</string>
     <string name="image_viewer_share">Share</string>
+    <!-- Artifact preview (HTML / SVG / Mermaid code blocks) -->
+    <string name="artifact_preview">Preview</string>
+    <string name="artifact_preview_diagram">Preview diagram</string>
+    <string name="artifact_preview_html_title">HTML preview</string>
+    <string name="artifact_preview_svg_title">SVG preview</string>
+    <string name="artifact_preview_mermaid_title">Diagram preview</string>
+    <string name="artifact_tab_preview">Preview</string>
+    <string name="artifact_tab_source">Source</string>
+    <string name="artifact_reload">Reload preview</string>
+    <string name="artifact_copy_source">Copy source</string>
+    <string name="artifact_copied">Copied</string>
+    <string name="artifact_dismiss_error">Dismiss error</string>
     <string name="plugins_memory_manage">Manage provider…</string>
     <string name="memory_provider_empty_title">No provider config</string>
     <string name="memory_provider_empty_desc">This provider has no configurable surface.</string>
@@ -1655,6 +1807,10 @@
     <string name="chat_attachment_photos">Photos</string>
     <string name="chat_attachment_file">File</string>
     <string name="chat_fast_mode_label">Fast</string>
+    <string name="model_daybreak_label">Daybreak</string>
+    <string name="model_daybreak_on">On</string>
+    <string name="model_daybreak_off">Off</string>
+    <string name="model_daybreak_profile_wide">Applies to all sessions in this profile</string>
     <string name="chat_fast_mode_unavailable">Fast mode unavailable for this model</string>
     <string name="chat_reasoning_default">Default</string>
     <string name="chat_reasoning_clamped_desc">Requested %1$s, route sends %2$s</string>
@@ -1677,7 +1833,7 @@
     <string name="context_window">Context window</string>
     <string name="context_window_usage_unavailable">Context window usage unavailable</string>
     <string name="gif_play">Play GIF</string>
-    <string name="kanban_filter_placeholder">Filter tasks by title, status, or assignee...</string>
+    <string name="kanban_filter_placeholder">Filter tasks…</string>
     <string name="logs_clipboard_label">Hermes Logs</string>
     <string name="logs_search_placeholder">Search logs...</string>
     <string name="mcp_no_match">No servers match &quot;%1$s&quot;</string>
@@ -1689,6 +1845,8 @@
 
     <!-- Timeline markers (issue #904) -->
     <string name="timeline_marker_model_switch">Model switched</string>
+    <string name="plugin_card_from">Plugin · %1$s</string>
+    <string name="plugin_card_cd">Card from plugin %1$s</string>
     <string name="timeline_marker_model_switch_to">Model switched to %1$s</string>
     <string name="timeline_marker_personality_switch">Personality switched</string>
     <string name="timeline_marker_auto_continue">Turn auto-continued</string>
@@ -1841,6 +1999,38 @@
     <string name="group_chat_stopped_by_user">Discussion stopped</string>
     <string name="group_chat_action_stop">Stop generation</string>
 
+    <!-- Settings redesign (grouped M3 Expressive hub & subpages) -->
+    <string name="settings_group_workspace">Workspace &amp; Security</string>
+    <string name="settings_group_experience">Experience</string>
+    <string name="settings_group_app">App</string>
+    <string name="settings_sec_notifications">Notifications</string>
+    <string name="settings_sec_security">Security &amp; Privacy</string>
+    <string name="settings_sec_general">General &amp; Behavior</string>
+    <string name="settings_summary_profile_active">%1$s · %2$d saved</string>
+    <string name="settings_summary_not_configured">Not configured</string>
+    <string name="settings_summary_security_profile_locked">Profile locked</string>
+    <string name="settings_summary_security_app_lock_on">App lock on</string>
+    <string name="settings_summary_security_default">App lock, certificates &amp; trust</string>
+    <string name="settings_summary_appearance_detail">%1$s · %2$s</string>
+    <string name="settings_summary_notifications_count">%1$d of %2$d enabled</string>
+    <string name="settings_summary_notifications_off">All off</string>
+    <string name="settings_summary_chat_detail">%1$d%% text · %2$s</string>
+    <string name="settings_summary_behavior_active">%1$s · %2$d active</string>
+    <string name="settings_summary_support">Support development on Ko-fi</string>
+    <string name="settings_chat_group_input">Input &amp; Streaming</string>
+    <string name="settings_chat_group_reading">Reading &amp; Typography</string>
+    <string name="settings_chat_group_details">Message Details &amp; Tools</string>
+    <string name="settings_security_group_access">Access Lock</string>
+    <string name="settings_security_group_network">Certificates &amp; Trust</string>
+    <string name="settings_security_certs_summary">Manage mTLS client certificates</string>
+    <string name="settings_behavior_group_language">Language</string>
+    <string name="settings_behavior_group_session">Session &amp; Connectivity</string>
+    <string name="settings_notifications_group_alerts">Background Alerts</string>
+    <string name="settings_connection_group_profiles">Server Profiles</string>
+    <string name="settings_connection_group_transport">Transport</string>
+    <string name="settings_appearance_group_theme">Theme</string>
+    <string name="settings_appearance_group_preset">Color Preset</string>
+
     <!-- Credential Vault (issue #1090) -->
     <string name="settings_sec_vault">Credential Vault</string>
     <string name="settings_summary_vault">Password managers &amp; credentials</string>
@@ -1991,6 +2181,22 @@
     <string name="plugins_update_consent_text">Updating %1$s requires the additional capabilities below. Nothing has been installed yet. Accept these capabilities and update?</string>
     <string name="plugins_update_consent_missing">The server did not provide capability details.</string>
     <string name="plugins_update_accept">Accept and update</string>
+    <string name="plugins_updates_heading">Plugin updates</string>
+    <string name="plugins_update_all">Update all</string>
+    <string name="plugins_updating_all">Updating…</string>
+    <string name="plugins_update_all_hint">Updates every plugin that has a newer catalog pin or Git commit.</string>
+    <string name="plugins_auto_update">Auto-update</string>
+    <string name="plugins_auto_update_hint_on">Checks every %1$d hours and applies updates.</string>
+    <string name="plugins_auto_update_hint_off">Updates are only applied when you press Update all.</string>
+    <string name="plugins_auto_update_hint_disabled">Automatic checks are disabled for this profile.</string>
+    <string name="plugins_update_all_summary_title">Update results</string>
+    <string name="plugins_update_all_summary_counts">%1$d updated, %2$d need review, %3$d failed</string>
+    <string name="plugins_update_all_review_hint">These plugins need your review before their update can apply.</string>
+    <string name="plugins_update_all_updated">updated</string>
+    <string name="plugins_update_all_current">already current</string>
+    <string name="plugins_update_all_failed">failed</string>
+    <string name="plugins_update_all_needs_review">needs review</string>
+    <string name="plugins_update_all_skipped">Skipped</string>
     <string name="sessions_storage_corrupt">Session storage is damaged for %1$s. History may be incomplete; previously loaded sessions are kept. Restore or recover the database on the server, then refresh.</string>
     <string name="account_connectors_reconnect">Reconnect</string>
     <string name="account_connectors_no_tools">No tools available</string>
@@ -2158,4 +2364,107 @@
         <item quantity="one">%1$d background process running</item>
         <item quantity="other">%1$d background processes running</item>
     </plurals>
+    <string name="hosted_rooms_title">Hosted rooms</string>
+    <string name="hosted_offline">Connect to a gateway to open hosted rooms</string>
+    <string name="hosted_unavailable">This gateway does not support hosted rooms</string>
+    <string name="hosted_legacy_unchanged">Your existing group chats are unchanged. Go back to open them.</string>
+    <string name="hosted_rooms_empty">No hosted rooms</string>
+    <string name="hosted_rooms_setup">Create a hosted room on your gateway, then refresh. Existing group chats are not migrated.</string>
+    <string name="hosted_read_only">Read only: the hosted room driver is unavailable</string>
+    <string name="hosted_log_empty">No room events yet</string>
+    <string name="hosted_retry_title">Retry task</string>
+    <string name="hosted_retry_warning">The previous attempt may have run. Retry this exact task only if you accept possible repeated effects.</string>
+    <string name="hosted_approval_title">Confirm approval response</string>
+    <string name="hosted_allow_once">Allow once</string>
+    <string name="hosted_deny">Deny</string>
+    <string name="hosted_send_uncertain">Send not confirmed. Reconnect and refresh before retrying.</string>
+    <string name="hosted_resend_same">Retry same message</string>
+    <string name="hosted_message">Message</string>
+    <string name="hosted_send">Send</string>
+    <string name="hosted_stop">Stop room</string>
+    <string name="hosted_leave_title">Leave hosted rooms?</string>
+    <string name="hosted_leave_warning">Your last message is not confirmed. The gateway might have accepted it. Check the room log before sending it again.</string>
+    <string name="hosted_leave">Leave</string>
+    <string name="hosted_activity_unavailable">Member activity unavailable</string>
+    <string name="hosted_activity_empty">No live member activity reported</string>
+    <string name="hosted_activity_queued">Queued</string>
+    <string name="hosted_activity_running">Running</string>
+    <string name="hosted_activity_stopping">Stopping</string>
+    <string name="hosted_round_limit">Round limit: %1$d</string>
+    <string name="hosted_round">Round %1$d</string>
+    <string name="hosted_round_of">Round %1$d of %2$d</string>
+    <string name="hosted_thread">Thread: %1$s</string>
+    <string name="hosted_tool">Tool: %1$s</string>
+    <string name="hosted_elapsed">Elapsed: %1$ds</string>
+    <string name="hosted_progress_age">Last progress: %1$ds ago</string>
+    <string name="hosted_target_idle">Room idle</string>
+    <string name="hosted_target_working">Room working</string>
+    <string name="hosted_target_waiting_approval">Waiting for approval</string>
+    <string name="hosted_target_waiting_retry">Waiting for a retry</string>
+    <string name="hosted_target_blocked">Blocked by an unresolved task</string>
+    <plurals name="hosted_target_approvals">
+        <item quantity="one">%1$d approval waiting</item>
+        <item quantity="other">%1$d approvals waiting</item>
+    </plurals>
+    <plurals name="hosted_target_retries">
+        <item quantity="one">%1$d task needs attention</item>
+        <item quantity="other">%1$d tasks need attention</item>
+    </plurals>
+    <plurals name="hosted_target_cancellable">
+        <item quantity="one">%1$d task can be cancelled</item>
+        <item quantity="other">%1$d tasks can be cancelled</item>
+    </plurals>
+    <string name="hosted_stop_title">Stop queued and running work?</string>
+    <string name="hosted_stop_warning">This cancels queued and running member turns in this room. The room log is kept.</string>
+    <string name="hosted_stop_confirm">Stop work</string>
+    <string name="hosted_discard_send">Discard unsent message</string>
+    <string name="hosted_discard_title">Discard this unsent message?</string>
+    <string name="hosted_discard_warning">Only your local copy is forgotten. If the gateway accepted it, the message is already in the room log.</string>
+    <string name="hosted_discard_confirm">Discard</string>
+
+    <string name="hosted_context_settings">Room settings</string>
+    <string name="hosted_context_purpose">Purpose</string>
+    <string name="hosted_context_notes">Shared notes</string>
+    <string name="hosted_context_applies_next">Changes apply from the next message.</string>
+    <string name="hosted_context_routing">Who answers unaddressed messages</string>
+    <string name="hosted_context_everyone">Everyone</string>
+    <string name="hosted_context_lead_mode">Lead</string>
+    <string name="hosted_context_lead_member">Lead member</string>
+    <string name="hosted_context_select_member">Select a member</string>
+    <string name="hosted_context_confirmed_lead">Lead: %1$s</string>
+    <string name="hosted_context_lead_unavailable">The lead is no longer a room member. Select a member or choose Everyone.</string>
+    <string name="hosted_context_loading">Loading room settings…</string>
+    <string name="hosted_context_saving">Saving…</string>
+    <string name="hosted_context_load_failed">Could not load room settings. Retry to get the current values.</string>
+    <string name="hosted_context_purpose_count">%1$d / %2$d characters</string>
+    <string name="hosted_context_notes_count">%1$d / %2$d bytes</string>
+    <string name="hosted_context_save_failed">Save not confirmed. Your draft is unchanged. Retry to submit it again.</string>
+    <string name="chat_model_label">Model</string>
+    <string name="chat_mic">Microphone</string>
+    <string name="chat_stop_listening">Stop listening</string>
+    <string name="chat_reasoning_none_label">No reasoning</string>
+    <string name="chat_reasoning_section">REASONING</string>
+    <string name="chat_reasoning_always_on">reasoning always on</string>
+    <string name="chat_reasoning_unsupported">no reasoning parameter for this model</string>
+    <string name="chat_menu_switch_connection_hint">Switch connection</string>
+    <string name="chat_connection_switcher_title">Switch connection</string>
+    <string name="chat_connection_switcher_open_settings">Connection settings</string>
+    <string name="chat_connection_active_desc">Active connection</string>
+    <string name="notif_folder_access_needed">Folder access needed</string>
+    <string name="notif_site_access_needed">Website access needed</string>
+    <string name="notif_action_allow">Allow</string>
+    <string name="notif_allow_sent">Allow sent to Hermes</string>
+    <string name="approval_folder_title">Folder access</string>
+    <string name="approval_site_title">Website access</string>
+    <string name="approval_access_read">Read only</string>
+    <string name="approval_access_read_write">Read and write</string>
+    <string name="approval_allow">Allow</string>
+    <string name="approval_always_allow">Always allow</string>
+    <string name="approval_deny">Deny</string>
+    <string name="approval_always_confirm_title">Always allow this?</string>
+    <string name="approval_always_confirm_body">This stays allowed without asking again until you change it.</string>
+    <string name="approval_deny_title">Deny access</string>
+    <string name="approval_deny_reason_label">Reason (optional)</string>
+    <string name="approval_deny_confirm">Deny</string>
+    <string name="chat_reply_continuing">Continuing…</string>
 </resources>

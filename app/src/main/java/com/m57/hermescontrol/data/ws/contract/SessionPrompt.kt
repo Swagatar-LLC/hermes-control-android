@@ -1,5 +1,6 @@
 package com.m57.hermescontrol.data.ws.contract
 
+import com.m57.hermescontrol.data.model.SessionMessage
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
@@ -11,6 +12,13 @@ data class SessionCreateParams(
     @SerialName("hidden") val hidden: Boolean? = null,
     @SerialName("cwd") val cwd: String? = null,
     @SerialName("cwd_explicit") val cwdExplicit: Boolean? = null,
+    // A model picked in a new-chat draft is set when the session is created, as on Desktop.
+    @SerialName("model") val model: String? = null,
+    @SerialName("provider") val provider: String? = null,
+    // Reasoning and fast mode picked in a draft. These are the legacy names. For a gateway with
+    // a session authority, RpcChannel renames them to `reasoning` and `service_tier`.
+    @SerialName("reasoning_effort") val reasoningEffort: String? = null,
+    @SerialName("fast") val fast: Boolean? = null,
 )
 
 /**
@@ -45,6 +53,15 @@ data class PromptSubmitParams(
     @SerialName("text") val text: String,
     @SerialName("queued") val queued: Boolean? = null,
     @SerialName("clarify_batch") val clarifyBatch: Boolean? = null,
+    val attachments: List<PromptImageRef>? = null,
+    @SerialName("submission_id") val submissionId: String? = null,
+)
+
+/** A staged gateway image, bound to this turn only on the session-authority route. */
+@Serializable
+data class PromptImageRef(
+    val path: String,
+    val mime: String,
 )
 
 // tolerant readers: all nullable with null defaults, only fields callers read
@@ -57,6 +74,8 @@ data class SessionCreateResult(
 @Serializable
 data class SessionResumeResult(
     @SerialName("session_id") val sessionId: String? = null,
+    val messages: List<SessionMessage>? = null,
+    val info: kotlinx.serialization.json.JsonElement? = null,
 )
 
 @Serializable

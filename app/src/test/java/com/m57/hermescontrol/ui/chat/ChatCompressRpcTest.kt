@@ -43,6 +43,7 @@ import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -165,6 +166,9 @@ class ChatCompressRpcTest {
         mockConnectionStatus.value = ConnectionStatus.CONNECTED
         mockEventsFlow.emit(WsEvent.GatewayReady(null))
         advanceUntilIdle()
+        // GatewayReady opens a draft; simulate the first action that creates the session.
+        vm.mintDraftSession()
+        advanceUntilIdle()
         val createRequestId = requireNotNull(sessionCreateRequestId) { "session.create was not sent" }
         mockEventsFlow.emit(
             WsEvent.RpcResult(createRequestId, mapOf("session_id" to runtimeId, "stored_session_id" to storageId)),
@@ -218,6 +222,61 @@ class ChatCompressRpcTest {
         }
 
     @Test
+    fun `authority preview displays report without resuming`() =
+        runTest {
+            val (vm, _) = createViewModelWithSession()
+            val methods = mutableListOf<String>()
+            every { HermesWsClient.request(capture(methods), any(), any()) } answers {
+                CompletableDeferred<Any?>(
+                    buildJsonObject {
+                        put("status", "preview")
+                        put("lines", buildJsonArray { add(JsonPrimitive("Preview report")) })
+                    },
+                )
+            }
+            vm.sendMessage("/compress --preview")
+            advanceUntilIdle()
+            assertTrue(
+                vm.uiState.value.messages
+                    .any { it.content == "Preview report" },
+            )
+            assertFalse(WsMethods.SESSION_RESUME in methods)
+        }
+
+    @Test
+    fun `authority compression resumes target and binds returned logical owner`() =
+        runTest {
+            val (vm, storageId) = createViewModelWithSession(runtimeId = "old-owner", storageId = "stored")
+            val resumes = mutableListOf<Map<String, Any>>()
+            every { HermesWsClient.request(WsMethods.SESSION_COMPRESS, any(), any()) } answers {
+                CompletableDeferred<Any?>(
+                    buildJsonObject {
+                        put("target_session_id", "new-tip")
+                        put("message_count", 1)
+                        put("summary", buildJsonObject { put("headline", "Compressed") })
+                    },
+                )
+            }
+            every { HermesWsClient.request(WsMethods.SESSION_RESUME, capture(resumes), any()) } answers {
+                CompletableDeferred<Any?>(
+                    buildJsonObject {
+                        put("session_id", "logical-owner")
+                        put("messages", buildJsonArray {})
+                    },
+                )
+            }
+            vm.sendMessage("/compress")
+            advanceUntilIdle()
+            assertEquals(JsonPrimitive("new-tip"), resumes.single()["session_id"])
+            assertEquals(storageId, vm.uiState.value.currentSessionId)
+            assertTrue(
+                vm.uiState.value.messages
+                    .any { it.content == "Compressed" },
+            )
+            assertEquals("logical-owner", com.m57.hermescontrol.data.session.ActiveSessionHolder.activeSessionId.value)
+        }
+
+    @Test
     fun `compress calls SESSION_COMPRESS not command dispatch or slash exec`() =
         runTest {
             val (vm, _) = createViewModelWithSession()
@@ -265,6 +324,43 @@ class ChatCompressRpcTest {
                 vm.uiState.value.messages
                     .last()
             assertEquals("Context compressed by the real gateway", lastMessage.content)
+        }
+
+    @Test
+    fun `stale running info in compress result does not relatch typing after the idle edge`() =
+        runTest {
+            // #1844: the gateway snapshots `info` inside its manual-compress turn (running=true),
+            // emits the running=false edge, and only then replies to the RPC.
+            val (vm, _) = createViewModelWithSession()
+            val deferred = CompletableDeferred<Any?>()
+            every {
+                HermesWsClient.request(WsMethods.SESSION_COMPRESS, any(), any())
+            } returns deferred
+
+            vm.sendMessage("/compress")
+            testDispatcher.scheduler.runCurrent()
+            mockEventsFlow.emit(WsEvent.SessionInfo(mapOf("running" to true), "session-xyz"))
+            advanceUntilIdle()
+            assertTrue("the compress turn shows as busy", vm.uiState.value.isAgentTyping)
+            mockEventsFlow.emit(WsEvent.SessionInfo(mapOf("running" to false), "session-xyz"))
+            advanceUntilIdle()
+
+            deferred.complete(
+                buildJsonObject {
+                    put("status", "compressed")
+                    put(
+                        "summary",
+                        buildJsonObject {
+                            put("headline", "Compression refused (summary would grow the conversation)")
+                        },
+                    )
+                    put("info", buildJsonObject { put("running", true) })
+                },
+            )
+            advanceUntilIdle()
+
+            assertFalse("typing must stay cleared after the compress reply", vm.uiState.value.isAgentTyping)
+            assertFalse(vm.uiState.value.canInterrupt)
         }
 
     @Test
@@ -389,9 +485,12 @@ class ChatCompressRpcTest {
 
             val lastAssistantMessage =
                 vm.uiState.value.messages
-                    .lastOrNull { it.role == MessageRole.ASSISTANT }
+                    .lastOrNull { it.role == MessageRole.SYSTEM }
             val expectedContent = "Context compressed\nTokens: 120k -> 35k (70% saved)\nTrimmed 14 earlier turns"
             assertEquals(expectedContent, lastAssistantMessage?.content)
+            // The full-bleed list draws a SYSTEM row with a displayKind as a timeline chip, which is blank
+            // for unknown kinds. The notice must stay a plain system row to be visible (#637).
+            assertNull(lastAssistantMessage?.displayKind)
         }
 
     @Test
@@ -461,7 +560,7 @@ class ChatCompressRpcTest {
                     it.role == MessageRole.ASSISTANT && it.content == "Compressed response"
                 }
             assertTrue("expected replacement assistant message", serverAssistantMsg != null)
-            val summaryMsg = messages.lastOrNull { it.role == MessageRole.ASSISTANT }
+            val summaryMsg = messages.lastOrNull { it.role == MessageRole.SYSTEM }
             assertEquals("Summary headline", summaryMsg?.content)
         }
 

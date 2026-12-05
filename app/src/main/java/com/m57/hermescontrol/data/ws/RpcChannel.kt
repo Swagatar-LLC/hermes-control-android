@@ -1,13 +1,18 @@
 package com.m57.hermescontrol.data.ws
 
+import com.m57.hermescontrol.data.local.DataScope
 import com.m57.hermescontrol.data.ws.contract.DESKTOP_SESSION_SOURCE
 import com.m57.hermescontrol.data.ws.contract.GUI_CREATE_SOURCE
 import com.m57.hermescontrol.data.ws.contract.RpcMethod
+import com.m57.hermescontrol.notification.DetachedReplyAdmissions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
@@ -16,9 +21,12 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
+import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -42,6 +50,9 @@ internal class RpcChannel(
     private val logParseFailure: (Exception) -> Unit = {},
     private val decorateParams: (String, Map<String, Any>) -> Map<String, Any> = { _, p -> p },
     private val createSourceHost: () -> String = { "" },
+    private val logQuietRefusal: (String) -> Unit = {},
+    private val detachedAdmissions: DetachedReplyAdmissions? = null,
+    private val detachedAdmissionOwner: () -> DataScope? = { null },
 ) {
     /** A single in-flight [request] awaiting its RPC result/error. */
     private data class PendingCall(
@@ -54,6 +65,15 @@ internal class RpcChannel(
     private val requestId = AtomicInteger(0)
     private val pendingCalls = ConcurrentHashMap<String, PendingCall>()
     private val capabilityRequestIds = ConcurrentHashMap.newKeySet<String>()
+    private val quietRequestIds = ConcurrentHashMap.newKeySet<String>()
+    private val _clientActivity = MutableStateFlow(false)
+
+    /** Backend advertised (in the `client.capabilities` result) that it keeps `client.activity` reports. */
+    val clientActivity: StateFlow<Boolean> = _clientActivity.asStateFlow()
+
+    /** Newest `execution_generation` seen per runtime session id (session-authority route only). */
+    private val generations = ConcurrentHashMap<String, Int>()
+    private val mutations = SessionMutations()
 
     /** #1711: hosts that refused `source: "desktop"` on `session.create` and take `"gui"`. */
     private val guiCreateHosts = ConcurrentHashMap.newKeySet<String>()
@@ -75,8 +95,16 @@ internal class RpcChannel(
         capabilityRequestIds.add(id)
     }
 
+    /** Fire-and-forget calls (identity hello, `client.activity`): the answer or refusal is swallowed. */
+    fun registerQuietRequest(id: String) {
+        quietRequestIds.add(id)
+    }
+
     fun clearCapabilityRequests() {
+        detachedAdmissions?.forgetRequests()
         capabilityRequestIds.clear()
+        quietRequestIds.clear()
+        _clientActivity.value = false
         declinesNotShown = false
         canonicalClarifyBatch = false
         sessionAuthority = false
@@ -104,6 +132,12 @@ internal class RpcChannel(
                 is WsEvent.RpcError -> event.id
                 else -> return false
             }
+        val isQuiet = synchronized(outboundLock) { quietRequestIds.remove(id) }
+        if (isQuiet) {
+            if (event is WsEvent.RpcError) logQuietRefusal("id=$id code=${event.error.code}")
+            removeQueuedMessage(id)
+            return true
+        }
         val isCapabilityResponse =
             synchronized(outboundLock) {
                 capabilityRequestIds.remove(id)
@@ -114,6 +148,7 @@ internal class RpcChannel(
             val result = event.result as? Map<*, *>
             declinesNotShown = result?.get("declines_not_shown") == true
             canonicalClarifyBatch = result?.get("canonical_clarify_batch") == true
+            _clientActivity.value = result?.get("client_activity") == true
         }
         removeQueuedMessage(id)
         return true
@@ -123,20 +158,50 @@ internal class RpcChannel(
         method: String,
         params: Map<String, Any>,
     ): JsonRpcRequest {
+        require(!sessionAuthority || method != WsMethods.SESSION_STATUS) {
+            "session.status is not available on the session-authority route"
+        }
         val id = nextId()
         val decorated = decorateParams(method, params)
+        val wire = wireMethod(method, decorated)
         val request =
             JsonRpcRequest(
                 id = id,
-                method = method,
+                method = wire,
                 params = decorated.mapValues { it.value.toJsonElement() },
             )
+        if (sessionAuthority && method == WsMethods.PROMPT_SUBMIT &&
+            (request.params["queued"] as? JsonPrimitive)?.booleanOrNull != true
+        ) {
+            val owner = detachedAdmissionOwner()
+            val sessionId = request.params["session_id"].eventStringOrNull()
+            if (owner != null && !sessionId.isNullOrBlank()) {
+                detachedAdmissions?.sent(id, owner, resolveStoredSessionId(sessionId) ?: sessionId)
+            }
+        }
+        if (wire == WsMethods.SESSION_MUTATE && method != wire) mutations.track(id, JsonObject(request.params))
         if (method != WsMethods.SESSION_CREATE || request.source() != DESKTOP_SESSION_SOURCE) return request
         val host = createSourceHost()
         if (host in guiCreateHosts) return request.withGuiSource()
         desktopCreates[id] = host to request
         return request
     }
+
+    /** The authority route serves the usage counters as `session.stats`; `session.usage` is not registered there. */
+    private fun wireMethod(
+        method: String,
+        params: Map<String, Any>,
+    ): String =
+        when {
+            !sessionAuthority -> method
+
+            method == WsMethods.SESSION_USAGE -> WsMethods.SESSION_STATS
+
+            // `toAuthorityWire` rewrote the params of an edit whose fences are known; otherwise it stays as sent.
+            params["operation"] != null && isMutationMethod(method) -> WsMethods.SESSION_MUTATE
+
+            else -> method
+        }
 
     private fun JsonRpcRequest.source(): String? = (params["source"] as? JsonPrimitive)?.contentOrNull
 
@@ -163,6 +228,10 @@ internal class RpcChannel(
 
     fun encodeRequest(request: JsonRpcRequest): String = json.encodeToString(request)
 
+    fun forgetDetachedAdmission(id: String) {
+        detachedAdmissions?.forgetRequest(id)
+    }
+
     /**
      * Send a JSON-RPC request that expects a result and returns a [CompletableDeferred] for it.
      */
@@ -171,12 +240,31 @@ internal class RpcChannel(
         params: Map<String, Any> = emptyMap(),
         timeoutMs: Long = HermesWsClient.REQUEST_TIMEOUT_MS,
         suppressErrorEvent: Boolean = false,
+    ): CompletableDeferred<Any?> = requestWithSender(method, params, timeoutMs, suppressErrorEvent, sendRequest)
+
+    /**
+     * Send a JSON-RPC request through a caller-supplied [sender] under [outboundLock].
+     */
+    fun requestOnSocket(
+        method: String,
+        params: Map<String, Any> = emptyMap(),
+        timeoutMs: Long = HermesWsClient.REQUEST_TIMEOUT_MS,
+        suppressErrorEvent: Boolean = false,
+        sender: (method: String, params: Map<String, Any>, onSent: (String) -> Unit) -> String,
+    ): CompletableDeferred<Any?> = requestWithSender(method, params, timeoutMs, suppressErrorEvent, sender)
+
+    private fun requestWithSender(
+        method: String,
+        params: Map<String, Any>,
+        timeoutMs: Long,
+        suppressErrorEvent: Boolean,
+        sender: (method: String, params: Map<String, Any>, onSent: (String) -> Unit) -> String,
     ): CompletableDeferred<Any?> =
         synchronized(outboundLock) {
             // #1564: arm the timeout within the same registration/teardown transaction.
             val deferred = CompletableDeferred<Any?>()
             val id =
-                sendRequest(method, params) { reqId ->
+                sender(method, params) { reqId ->
                     pendingCalls[reqId] = PendingCall(method, deferred, suppressErrorEvent = suppressErrorEvent)
                 }
             deferred.invokeOnCompletion { cause ->
@@ -241,7 +329,147 @@ internal class RpcChannel(
         require(encoded is JsonObject) {
             "RPC params for ${method.name} must serialize to a JsonObject, got ${encoded::class.simpleName}"
         }
-        return encoded
+        return toAuthorityWire(method.name, encoded)
+    }
+
+    /**
+     * The session authority speaks the canonical wire: its params are exact, so each method below
+     * is rewritten here once, for every caller. A legacy route stays untouched; it may refuse the
+     * new keys.
+     *
+     * - `prompt.submit` (#1802): admits only identified input. The id is minted once, so a frame
+     *   the offline queue replays after a dropped ack carries the same id and is de-duplicated.
+     * - `session.interrupt` / `steer` / `redirect`: fenced by the turn's `execution_generation`.
+     * - `approval.respond`: exactly `{session_id, execution_generation, prompt_id, choice}`.
+     */
+    private fun toAuthorityWire(
+        method: String,
+        params: JsonObject,
+    ): JsonObject {
+        if (method == WsMethods.PROMPT_SUBMIT) {
+            // Legacy prompts consume queued images instead; the authority rejects an empty list.
+            val withoutUnusedAttachments =
+                if ("attachments" in params &&
+                    (!sessionAuthority || (params["attachments"] as? JsonArray).isNullOrEmpty())
+                ) {
+                    JsonObject(params - "attachments")
+                } else {
+                    params
+                }
+            if (!sessionAuthority) {
+                return if ("submission_id" in withoutUnusedAttachments) {
+                    JsonObject(withoutUnusedAttachments - "submission_id")
+                } else {
+                    withoutUnusedAttachments
+                }
+            }
+            val existingSubmissionId =
+                (withoutUnusedAttachments["submission_id"] as? JsonPrimitive)
+                    ?.takeIf { it.isString }
+                    ?.content
+                    ?.takeIf { it.isNotBlank() }
+            return if (existingSubmissionId != null || "input_id" in withoutUnusedAttachments) {
+                withoutUnusedAttachments
+            } else {
+                JsonObject(
+                    withoutUnusedAttachments + ("submission_id" to JsonPrimitive(UUID.randomUUID().toString())),
+                )
+            }
+        }
+        if (!sessionAuthority) return params
+        return when (method) {
+            WsMethods.SESSION_TITLE,
+            WsMethods.SESSION_ARCHIVE,
+            WsMethods.SESSION_DELETE,
+            WsMethods.SESSION_WORKSPACE_MOVE,
+            WsMethods.SESSION_COMPRESS,
+            WsMethods.SESSION_BRANCH,
+            WsMethods.SESSION_BRANCH_WHOLE,
+            // Only config.set key=model (a model pick); prepare passes every other key through unchanged.
+            WsMethods.CONFIG_SET,
+            -> {
+                val sessionId = (params["session_id"] ?: params["session_key"]).eventStringOrNull()
+                mutations.prepare(method, params, sessionId?.let { generations[it] }) ?: params
+            }
+
+            WsMethods.SESSION_INTERRUPT, WsMethods.SESSION_STEER, WsMethods.SESSION_REDIRECT -> {
+                withGeneration(params)
+            }
+
+            // Draft settings. The session authority's session.create accepts only a fixed set of
+            // keys and names these two `reasoning` and `service_tier`. It rejects the legacy
+            // names as invalid_params.
+            WsMethods.SESSION_CREATE -> {
+                if ("reasoning_effort" !in params && "fast" !in params) {
+                    params
+                } else {
+                    JsonObject(
+                        buildMap {
+                            putAll(params - "reasoning_effort" - "fast")
+                            params["reasoning_effort"]?.let { put("reasoning", it) }
+                            if ((params["fast"] as? JsonPrimitive)?.booleanOrNull == true) {
+                                put("service_tier", JsonPrimitive("fast"))
+                            }
+                        },
+                    )
+                }
+            }
+
+            WsMethods.APPROVAL_RESPOND -> {
+                val promptId = params["prompt_id"] ?: params["request_id"] ?: return params
+                val choice = params["choice"] ?: return params
+                val fenced = withGeneration(params)
+                val generation = fenced["execution_generation"] ?: return params
+                JsonObject(
+                    mapOf(
+                        "session_id" to (params["session_id"] ?: return params),
+                        "execution_generation" to generation,
+                        "prompt_id" to promptId,
+                        "choice" to choice,
+                    ),
+                )
+            }
+
+            else -> {
+                params
+            }
+        }
+    }
+
+    private fun withGeneration(params: JsonObject): JsonObject {
+        if ("execution_generation" in params) return params
+        val sessionId = params["session_id"].eventStringOrNull() ?: return params
+        val generation = generations[sessionId] ?: return params
+        return JsonObject(params + ("execution_generation" to JsonPrimitive(generation)))
+    }
+
+    /** Remember the newest `execution_generation` each session event carries; it never moves back. */
+    private fun recordGeneration(params: JsonObject) {
+        val sessionId = params.eventSessionId().takeUnless { it.isNullOrBlank() } ?: return
+        val generation =
+            (
+                (params["execution_generation"] ?: (params["payload"] as? JsonObject)?.get("execution_generation"))
+                    as? JsonPrimitive
+            )?.intOrNull ?: return
+        generations.merge(sessionId, generation) { old, new -> maxOf(old, new) }
+    }
+
+    /** A canonical create/resume snapshot carries both fences even when no session.info event follows. */
+    private fun recordSnapshotFences(result: JsonElement?) {
+        if (!sessionAuthority || result !is JsonObject) return
+        if (result["revision"] == null || result["execution_generation"] == null) return
+        val sessionId = result.eventSessionId().takeUnless { it.isNullOrBlank() } ?: return
+        mutations.adoptEvent("session.info", sessionId, result)
+        recordGeneration(result)
+    }
+
+    private fun recordRevision(params: JsonObject) {
+        val sessionId = params.eventSessionId().takeUnless { it.isNullOrBlank() } ?: return
+        mutations.adoptEvent(
+            (params["type"] as? JsonPrimitive)?.contentOrNull,
+            sessionId,
+            params["payload"] as? JsonObject,
+        )
     }
 
     /** Complete (or fail) a single pending call and cancel its timer. */
@@ -250,6 +478,7 @@ internal class RpcChannel(
         result: Any?,
         error: JsonRpcError?,
     ) {
+        mutations.settle(id, result as? JsonElement, error?.data)
         val call = pendingCalls.remove(id) ?: return
         removeQueuedMessage(id)
         call.timeoutJob?.cancel()
@@ -339,12 +568,42 @@ internal class RpcChannel(
     ) {
         val event =
             try {
-                val rpc = json.decodeFromString<JsonRpcResponse>(text)
+                val decoded = json.decodeFromString<JsonRpcResponse>(text)
+                val rpc =
+                    if (decoded.id != null && decoded.error == null) {
+                        recordSnapshotFences(decoded.result)
+                        decoded.copy(result = mutations.mapResult(decoded.id, decoded.result))
+                    } else {
+                        decoded
+                    }
+                if (rpc.id == null) {
+                    rpc.params?.let(::recordRevision)
+                    rpc.params?.let(::recordGeneration)
+                }
                 // Resolve pending request() calls with the RAW JsonElement from
                 // rpc.result, BEFORE EventParser.parse() converts it via toAny().
                 // This preserves integer/float type fidelity needed by callers
                 // that re-deserialize the result into typed data classes.
                 val rpcId = rpc.id
+                if (sessionAuthority && rpcId != null && rpc.result is JsonObject) {
+                    val result = rpc.result
+                    if (result["admission_id"] != null && result["ref"] is JsonObject) {
+                        detachedAdmissions?.acknowledge(
+                            rpcId,
+                            detachedAdmissionOwner(),
+                            (result["ref"] as? JsonObject)?.get("session_id").eventStringOrNull(),
+                            result["admission_id"].eventStringOrNull(),
+                            result["status"].eventStringOrNull(),
+                        )
+                    }
+                    val sessionId = result["session_id"].eventStringOrNull()
+                    if (!sessionId.isNullOrBlank()) {
+                        mutations.adoptEvent("session.updated", sessionId, result)
+                        (result["execution_generation"] as? JsonPrimitive)?.intOrNull?.let { generation ->
+                            generations.merge(sessionId, generation) { old, new -> maxOf(old, new) }
+                        }
+                    }
+                }
                 if (rpcId != null && rpc.error == null && rpc.result != null) {
                     onResult(rpcId)
                     removeQueuedMessage(rpcId)
@@ -395,6 +654,8 @@ internal class RpcChannel(
         when (event) {
             is WsEvent.GatewayReady -> {
                 sessionAuthority = event.data?.get("session_authority") == true
+                generations.clear()
+                mutations.clear()
             }
 
             is WsEvent.RpcResult -> {
@@ -405,6 +666,7 @@ internal class RpcChannel(
             }
 
             is WsEvent.RpcError -> {
+                detachedAdmissions?.forgetRequest(event.id)
                 if (retryCreateWithGuiSource(event)) return
                 onError(event.id)
                 if (pendingCalls[event.id]?.suppressErrorEvent == true) {
@@ -426,3 +688,18 @@ internal class RpcChannel(
         emitEvent(event)
     }
 }
+
+/** Legacy methods the session authority serves as `session.mutate`. */
+private fun isMutationMethod(method: String) =
+    method in
+        setOf(
+            WsMethods.SESSION_TITLE,
+            WsMethods.SESSION_ARCHIVE,
+            WsMethods.SESSION_DELETE,
+            WsMethods.SESSION_WORKSPACE_MOVE,
+            WsMethods.SESSION_COMPRESS,
+            WsMethods.SESSION_BRANCH,
+            WsMethods.SESSION_BRANCH_WHOLE,
+            // config.set key=model -> session.mutate operation=model (see SessionMutations.prepare).
+            WsMethods.CONFIG_SET,
+        )

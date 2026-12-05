@@ -100,6 +100,29 @@ private fun stripSealedOrphanPrefix(
 }
 
 /**
+ * #1832: strip reasoning already sealed onto this turn's segment rows from a
+ * later trace. Gateways that re-send the whole turn's reasoning would
+ * otherwise render the sealed trace again on the next segment. Returns the
+ * input unchanged when no sealed trace leads it.
+ */
+internal fun stripSealedReasoning(
+    reasoning: String,
+    sealedReasoning: List<String>,
+): String {
+    if (sealedReasoning.isEmpty() || reasoning.isBlank()) return reasoning
+    var rest = reasoning.trim()
+    var stripped = false
+    for (sealed in sealedReasoning) {
+        val trace = sealed.trim()
+        if (trace.isNotEmpty() && rest.startsWith(trace)) {
+            rest = rest.removePrefix(trace).trimStart()
+            stripped = true
+        }
+    }
+    return if (stripped) rest else reasoning
+}
+
+/**
  * Pure state reducer for WebSocket events.
  *
  * Transforms [ChatUiState] in response to each [WsEvent] and returns a
@@ -184,6 +207,7 @@ object ChatWsEventReducer {
                 is WsEvent.VaultCodeRequest -> event.sessionId
                 is WsEvent.VaultCodeExpire -> event.sessionId
                 is WsEvent.StatusUpdate -> event.sessionId
+                is WsEvent.PluginCard -> event.sessionId
                 else -> null
             }
         if (eventSessionId != null && (currentSessionId == null || eventSessionId != currentSessionId)) {
@@ -309,12 +333,14 @@ object ChatWsEventReducer {
             is WsEvent.ReactionEvent -> ReducerResult(state = state, streamingState = streamingState)
 
             // MessageInterim seals a segment for StreamSegmentGate; reducer is a no-op
-            is WsEvent.MessageInterim -> ReducerResult(state = state, streamingState = streamingState)
+            is WsEvent.MessageInterim -> onMessageInterim(state, streamingState, event, mediaUrl)
 
             is WsEvent.MessageReactionUpdated -> onMessageReaction(state, streamingState, event)
 
             // Change events (issue #784) are consumed by their screens' ViewModels
-            is WsEvent.ChangeEvent -> ReducerResult(state = state, streamingState = streamingState)
+            is WsEvent.ChangeEvent,
+            is WsEvent.GroupsChanged,
+            -> ReducerResult(state = state, streamingState = streamingState)
 
             // #1563: ephemeral notifications must never become transcript rows.
             is WsEvent.NotificationShow,
@@ -323,6 +349,8 @@ object ChatWsEventReducer {
 
             // TranscriptResyncRequired is handled by ChatViewModel directly (refetch history on replay gap)
             is WsEvent.TranscriptResyncRequired -> ReducerResult(state = state, streamingState = streamingState)
+
+            is WsEvent.PluginCard -> onPluginCard(state, streamingState, event)
         }
 
     // ── GatewayReady ──────────────────────────────────────────────────
@@ -431,6 +459,80 @@ object ChatWsEventReducer {
         return ReducerResult(state = state, streamingState = streamingState)
     }
 
+    // ── MessageInterim ────────────────────────────────────────────────
+
+    private fun onMessageInterim(
+        state: ChatUiState,
+        streamingState: StreamingState,
+        event: WsEvent.MessageInterim,
+        mediaUrl: (path: String) -> String?,
+    ): ReducerResult {
+        val streamingMessage = streamingState.streamingMessage
+        val streamingReasoning =
+            streamingState.reasoningText.ifBlank { streamingMessage?.reasoningText.orEmpty() }
+        val resolvedText =
+            when {
+                streamingMessage != null && streamingMessage.content.isNotBlank() -> streamingMessage.content
+                event.text.isNotBlank() -> event.text
+                else -> ""
+            }
+        if (resolvedText.isBlank()) {
+            return ReducerResult(state = state, streamingState = streamingState)
+        }
+        // Avoid duplicating an identical interim segment already sealed earlier in this turn.
+        val lastSealedContent =
+            streamingState.sealedOrphanIds
+                .lastOrNull()
+                ?.let { id ->
+                    state.messages
+                        .lastOrNull { it.id == id }
+                        ?.content
+                        ?.trim()
+                }
+        if (lastSealedContent != null && lastSealedContent == resolvedText.trim()) {
+            return ReducerResult(state = state, streamingState = streamingState)
+        }
+
+        val base = streamingMessage ?: ChatMessage(role = MessageRole.ASSISTANT, content = "")
+        val finalized =
+            base
+                .copy(
+                    content = resolvedText,
+                    isStreaming = false,
+                    reasoningText = streamingReasoning,
+                    finishTimestamp = System.currentTimeMillis(),
+                    tokenCount = null,
+                    tps = null,
+                ).withHostMedia(mediaUrl)
+        val effects = mutableListOf<ReducerEffect>()
+        state.currentSessionId?.let { sid ->
+            effects.add(ReducerEffect.PersistMessage(finalized, sid))
+        }
+        val nextStreamingState =
+            streamingState.copy(
+                streamingMessage = null,
+                isThinking = false,
+                thinkingText = "",
+                isReasoning = false,
+                reasoningText = "",
+                sealedReasoning =
+                    finalized.reasoningText
+                        .takeIf { it.isNotBlank() }
+                        ?.let { streamingState.sealedReasoning + it }
+                        ?: streamingState.sealedReasoning,
+                sealedOrphanIds = streamingState.sealedOrphanIds + finalized.id,
+            )
+        return ReducerResult(
+            state =
+                state.copy(
+                    messages = state.messages.upsertById(finalized),
+                    isAgentTyping = true,
+                ),
+            streamingState = nextStreamingState,
+            effects = effects,
+        )
+    }
+
     // ── ThinkingDelta ─────────────────────────────────────────────────
 
     private fun onThinkingDelta(
@@ -438,6 +540,16 @@ object ChatWsEventReducer {
         streamingState: StreamingState,
         event: WsEvent.ThinkingDelta,
     ): ReducerResult {
+        if (event.token.isEmpty()) {
+            return ReducerResult(
+                state = state,
+                streamingState =
+                    streamingState.copy(
+                        isThinking = false,
+                        thinkingText = "",
+                    ),
+            )
+        }
         val currentContent = streamingState.thinkingText + event.token
         return ReducerResult(
             state = state,
@@ -478,39 +590,58 @@ object ChatWsEventReducer {
         // per-token reasoning.delta events were dropped or wiped by a
         // mid-turn tool.start. Attach it to the live streaming message so
         // message.complete carries it into the finalized bubble.
-        val text = event.text
-        return if (!text.isNullOrBlank() && streamingState.streamingMessage != null) {
-            // Issue #842: the gateway ALSO re-sends the agent's interim
-            // NARRATION as reasoning.available ~40ms before each tool.start
-            // (the commentary already rendered as the message body, echoed
-            // verbatim). Attaching the echo as reasoning would make every
-            // narration bubble render its own text twice (body + Reasoning
-            // card). Real reasoning never equals the message content, so the
-            // exact-content echo is skipped and the reasoning.delta trace
-            // (already in streamingState) stays authoritative.
-            val content = streamingState.streamingMessage.content
-            if (text.trim() == content.trim()) {
-                ReducerResult(
-                    state = state,
-                    streamingState = streamingState.copy(isReasoning = true),
-                )
-            } else {
-                ReducerResult(
-                    state = state,
-                    streamingState =
-                        streamingState.copy(
-                            isReasoning = true,
-                            reasoningText = text,
-                            streamingMessage = streamingState.streamingMessage.copy(reasoningText = text),
-                        ),
-                )
-            }
-        } else {
-            ReducerResult(
+        // #1832: drop the part of a whole-turn trace already sealed at tool.start.
+        val text = event.text?.let { stripSealedReasoning(it, streamingState.sealedReasoning) }
+        if (text.isNullOrBlank()) {
+            return ReducerResult(
                 state = state,
                 streamingState = streamingState.copy(isReasoning = true),
             )
         }
+        val trimmedText = text.trim()
+        val liveContent = streamingState.streamingMessage?.content?.trim()
+        val lastSealedOrphanContent =
+            streamingState.sealedOrphanIds
+                .lastOrNull()
+                ?.let { id ->
+                    state.messages
+                        .lastOrNull { it.id == id }
+                        ?.content
+                        ?.trim()
+                }
+        // Issue #842: the gateway ALSO re-sends the agent's interim NARRATION as
+        // reasoning.available ~40ms before each tool.start (either while the
+        // narration is still in streamingMessage or right after message.interim
+        // sealed it). Skip the exact-content echo so narration is never rendered
+        // twice (body + Reasoning card).
+        if (trimmedText == liveContent || trimmedText == lastSealedOrphanContent) {
+            return ReducerResult(
+                state = state,
+                streamingState =
+                    if (streamingState.streamingMessage != null) {
+                        streamingState.copy(isReasoning = true)
+                    } else {
+                        streamingState
+                    },
+            )
+        }
+        val targetMessage =
+            streamingState.streamingMessage?.copy(reasoningText = text)
+                ?: ChatMessage(
+                    role = MessageRole.ASSISTANT,
+                    content = "",
+                    reasoningText = text,
+                    isStreaming = true,
+                )
+        return ReducerResult(
+            state = state,
+            streamingState =
+                streamingState.copy(
+                    isReasoning = true,
+                    reasoningText = text,
+                    streamingMessage = targetMessage,
+                ),
+        )
     }
 
     // ── MessageComplete ───────────────────────────────────────────────
@@ -539,10 +670,30 @@ object ChatWsEventReducer {
         // whatever reasoning.delta deltas accumulated during streaming.
         // Fixes: a mid-turn tool.start wiping the streaming reasoning used
         // to leave the finalized bubble with no reasoning card at all.
+        val rawReasoning =
+            stripSealedReasoning(
+                event.reasoning
+                    ?.takeIf { it.isNotBlank() }
+                    ?: streamingState.reasoningText.ifBlank { streaming?.reasoningText ?: "" },
+                streamingState.sealedReasoning,
+            )
+        val sealedOrphanContents =
+            if (streamingState.sealedOrphanIds.isEmpty()) {
+                emptySet()
+            } else {
+                usageState.messages
+                    .asSequence()
+                    .filter { it.id in streamingState.sealedOrphanIds }
+                    .map { it.content.trim() }
+                    .filter { it.isNotEmpty() }
+                    .toSet()
+            }
         val reasoning =
-            event.reasoning
-                ?.takeIf { it.isNotBlank() }
-                ?: streamingState.reasoningText.ifBlank { streaming?.reasoningText ?: "" }
+            if (rawReasoning.trim() in sealedOrphanContents) {
+                ""
+            } else {
+                rawReasoning
+            }
         // Issue #842: the complete payload carries the FULL final text, which
         // often repeats commentary already sealed into its own bubble(s) at
         // each tool.start. Strip the sealed prefix so the final bubble shows
@@ -586,7 +737,8 @@ object ChatWsEventReducer {
             effects.add(ReducerEffect.RefreshSessions)
             effects.add(ReducerEffect.RefreshContextUsage)
             return ReducerResult(
-                state = usageState.copy(messages = updatedMessages, isAgentTyping = false),
+                // #1779: a turn that ends here cannot still wait on a clarify answer.
+                state = usageState.copy(messages = updatedMessages, isAgentTyping = false, clarifyRequest = null),
                 streamingState = StreamingState(),
                 effects = effects,
             )
@@ -750,7 +902,7 @@ object ChatWsEventReducer {
         val streaming =
             streamingState.streamingMessage
                 ?: return ReducerResult(
-                    state = state.copy(isAgentTyping = false),
+                    state = state.copy(isAgentTyping = false, clarifyRequest = null),
                     streamingState = streamingState.takeIf { it.interruptedMessage != null } ?: StreamingState(),
                 )
         val reasoning =
@@ -779,6 +931,7 @@ object ChatWsEventReducer {
                 state.copy(
                     messages = state.messages.upsertById(msg),
                     isAgentTyping = false,
+                    clarifyRequest = null,
                 ),
             streamingState = StreamingState(),
             effects = effects,
@@ -814,20 +967,24 @@ object ChatWsEventReducer {
         // parity). The sealed id is tracked in StreamingState so
         // onMessageComplete can strip the repeated prefix — the complete
         // payload often re-carries the same commentary text.
+        //
+        // #1832: a reasoning-only segment (the model thought, then called the
+        // tool without narrating) is sealed too. Left live, it stayed hoisted
+        // above the tool card and the post-tool reasoning streamed into it,
+        // replacing the pre-tool trace until the REST reload split them.
         var orphanToPersist: ChatMessage? = null
+        val streamingReasoning =
+            streamingState.reasoningText.ifBlank { streamingState.streamingMessage?.reasoningText.orEmpty() }
+        val streamingMessage = streamingState.streamingMessage
         val newState =
-            if (streamingState.streamingMessage?.content?.isNotEmpty() == true) {
-                val reasoning =
-                    if (streamingState.reasoningText.isNotBlank()) {
-                        streamingState.reasoningText
-                    } else {
-                        streamingState.streamingMessage.reasoningText
-                    }
+            if (streamingMessage != null &&
+                (streamingMessage.content.isNotEmpty() || streamingReasoning.isNotBlank())
+            ) {
                 val finalized =
-                    streamingState.streamingMessage
+                    streamingMessage
                         .copy(
                             isStreaming = false,
-                            reasoningText = reasoning,
+                            reasoningText = streamingReasoning,
                             finishTimestamp = System.currentTimeMillis(),
                             tokenCount = null,
                             tps = null,
@@ -849,17 +1006,29 @@ object ChatWsEventReducer {
         }
 
         // Issue #771: KEEP the streaming state across a tool call when the
-        // stream has nothing to seal yet (a reasoning-model turn streams its
-        // thinking BEFORE the tool starts) — wiping it made the reasoning
-        // bubble vanish mid-turn. When an orphan WAS sealed (interim text
-        // before the tool), the streaming message is done — null it, keep the
-        // reasoning text in shared state, and remember the sealed orphan so
-        // message.complete can strip the repeated prefix.
+        // stream has nothing to seal yet — wiping it made the reasoning bubble
+        // vanish mid-turn. When a segment WAS sealed, the streaming message is
+        // done: null it and remember a text orphan so message.complete can
+        // strip the repeated prefix. The sealed row now owns the reasoning, so
+        // clear the shared copy (#1832, #1831): otherwise the next segment
+        // re-attaches the same trace and it renders (and persists) twice.
         val finalStreamingState =
             if (orphanToPersist != null) {
                 streamingState.copy(
                     streamingMessage = null,
-                    sealedOrphanIds = streamingState.sealedOrphanIds + orphanToPersist.id,
+                    isReasoning = false,
+                    reasoningText = "",
+                    sealedReasoning =
+                        orphanToPersist.reasoningText
+                            .takeIf { it.isNotBlank() }
+                            ?.let { streamingState.sealedReasoning + it }
+                            ?: streamingState.sealedReasoning,
+                    sealedOrphanIds =
+                        if (orphanToPersist.content.isNotEmpty()) {
+                            streamingState.sealedOrphanIds + orphanToPersist.id
+                        } else {
+                            streamingState.sealedOrphanIds
+                        },
                 )
             } else {
                 streamingState
@@ -997,6 +1166,8 @@ object ChatWsEventReducer {
                             questions = questions,
                             serverRequestId = event.serverRequestId,
                             lockedAnswers = event.lockedAnswers,
+                            sessionId = event.sessionId,
+                            executionGeneration = event.executionGeneration,
                         ),
                     isAgentTyping = false,
                 ),
@@ -1008,7 +1179,7 @@ object ChatWsEventReducer {
         streamingState: StreamingState,
         event: WsEvent.ClarifyExpire,
     ): ReducerResult =
-        if (event.clarifyId == null || state.clarifyRequest?.clarifyId == event.clarifyId) {
+        if (event.clarifyId == null || state.clarifyRequest?.requestIds?.contains(event.clarifyId) == true) {
             ReducerResult(
                 state = state.copy(clarifyRequest = null),
                 streamingState = streamingState,
@@ -1134,16 +1305,17 @@ object ChatWsEventReducer {
         streamingState: StreamingState,
         event: WsEvent.SessionTitle,
     ): ReducerResult {
+        val title = shortSessionTitle(event.title)
         val isCurrent = state.currentSessionId == event.storedSessionId
         val rowKnown = state.sessions.any { it.id == event.storedSessionId }
         if (!isCurrent && !rowKnown) return ReducerResult(state = state, streamingState = streamingState)
         return ReducerResult(
             state =
                 state.copy(
-                    chatTitle = if (isCurrent) event.title else state.chatTitle,
+                    chatTitle = if (isCurrent) title else state.chatTitle,
                     sessions =
                         state.sessions.map {
-                            if (it.id == event.storedSessionId) it.copy(title = event.title) else it
+                            if (it.id == event.storedSessionId) it.copy(title = title) else it
                         },
                 ),
             streamingState = streamingState,
@@ -1184,7 +1356,12 @@ object ChatWsEventReducer {
 
             // Durable notices the desktop/TUI also paint into the transcript.
             "goal", "loop", "warn", "fallback" -> {
-                appendGatewayNotice(state, streamingState, text)
+                // Background title-generation failures (e.g. HTTP 429) are not conversation content.
+                if (isTitleGenerationFailure(text)) {
+                    ReducerResult(state = state, streamingState = streamingState)
+                } else {
+                    appendGatewayNotice(state, streamingState, text)
+                }
             }
 
             else -> {
@@ -1204,6 +1381,7 @@ object ChatWsEventReducer {
         streamingState: StreamingState,
         text: String?,
         extraEffects: List<ReducerEffect> = emptyList(),
+        persist: Boolean = true,
     ): ReducerResult {
         if (text.isNullOrBlank()) {
             return ReducerResult(state = state, streamingState = streamingState, effects = extraEffects)
@@ -1217,7 +1395,9 @@ object ChatWsEventReducer {
         return ReducerResult(
             state = state.copy(messages = state.messages + notice),
             streamingState = streamingState,
-            effects = extraEffects + listOfNotNull(sid?.let { ReducerEffect.PersistMessage(notice, it) }),
+            effects =
+                extraEffects +
+                    listOfNotNull(sid?.takeIf { persist }?.let { ReducerEffect.PersistMessage(notice, it) }),
         )
     }
 
@@ -1236,7 +1416,8 @@ object ChatWsEventReducer {
         val usageState =
             event.rawPayload?.let(::parseUsageSnapshot)?.let { applyUsageSnapshot(state, it, allowModelUpdate) }
                 ?: state
-        val text = event.text.trim()
+        // A paused turn goes on by itself: its closing notice reads "Continuing…" and is not stored.
+        val text = if (event.paused) GatewayNotice.CONTINUING else event.text.trim()
         val effects = mutableListOf<ReducerEffect>()
         var messages = usageState.messages
         if (text == GatewayNotice.REPETITION_LOOP_INTERRUPTED) {
@@ -1259,7 +1440,7 @@ object ChatWsEventReducer {
         effects += ReducerEffect.RefreshSessions
         effects += ReducerEffect.RefreshContextUsage
         val settled = usageState.copy(messages = messages, isAgentTyping = false, clarifyRequest = null)
-        return appendGatewayNotice(settled, StreamingState(), text, effects)
+        return appendGatewayNotice(settled, StreamingState(), text, effects, persist = !event.paused)
     }
 
     /** Paints a live tapback on the row whose gateway id matches; unmatched rows arrive with the next REST load. */
@@ -1274,6 +1455,52 @@ object ChatWsEventReducer {
         val messages =
             state.messages.map {
                 if (it.serverRowId == event.rowId) it.copy(reactions = event.reactions) else it
+            }
+        return ReducerResult(state = state.copy(messages = messages), streamingState = streamingState)
+    }
+
+    private fun onPluginCard(
+        state: ChatUiState,
+        streamingState: StreamingState,
+        event: WsEvent.PluginCard,
+    ): ReducerResult {
+        val card =
+            PluginCardMeta(
+                pluginId = event.pluginId,
+                cardId = event.cardId,
+                directiveName = event.directiveName,
+                directiveAttrs = event.directiveAttrs,
+            )
+        val id = pluginCardMessageId(event.pluginId, event.cardId)
+        val row =
+            ChatMessage(
+                id = id,
+                role = MessageRole.SYSTEM,
+                content = event.text,
+                pluginCard = card,
+            )
+        val index =
+            state.messages.indexOfFirst { existing ->
+                existing.id == id ||
+                    (
+                        existing.pluginCard?.pluginId == event.pluginId &&
+                            existing.pluginCard.cardId == event.cardId
+                    )
+            }
+        val messages =
+            if (index < 0) {
+                state.messages + row
+            } else {
+                state.messages.toMutableList().also { list ->
+                    val previous = list[index]
+                    list[index] =
+                        row.copy(
+                            id = previous.id,
+                            timestamp = previous.timestamp,
+                            restId = previous.restId,
+                            serverRowId = previous.serverRowId,
+                        )
+                }
             }
         return ReducerResult(state = state.copy(messages = messages), streamingState = streamingState)
     }
@@ -1361,6 +1588,7 @@ object ChatWsEventReducer {
             event.payload?.get(
                 "subagent_id",
             ) as? String ?: event.payload?.get("child_session_id") as? String
+        val childSessionId = event.payload?.get("child_session_id") as? String
 
         val indicators = state.subagentIndicators.toMutableList()
         val idx =
@@ -1399,6 +1627,7 @@ object ChatWsEventReducer {
                 status = finalStatus,
                 summary = summary ?: (if (idx >= 0) indicators[idx].summary else null),
                 subagentId = subagentId ?: (if (idx >= 0) indicators[idx].subagentId else null),
+                childSessionId = childSessionId ?: (if (idx >= 0) indicators[idx].childSessionId else null),
                 logs = trimmedLogs,
                 durationSeconds = durationSeconds ?: (if (idx >= 0) indicators[idx].durationSeconds else null),
                 model = model ?: (if (idx >= 0) indicators[idx].model else null),
@@ -1552,4 +1781,20 @@ fun hydrateTodosFromMessages(messages: List<ChatMessage>): List<TodoItem> {
         }
     }
     return emptyList()
+}
+
+private const val SESSION_TITLE_MAX = 40
+
+/** Caps a title at ~40 chars on a word boundary with an ellipsis (a gateway fallback can be the whole prompt). */
+internal fun shortSessionTitle(title: String): String {
+    val t = title.trim()
+    if (t.length <= SESSION_TITLE_MAX) return t
+    val cut = t.take(SESSION_TITLE_MAX)
+    val word = cut.substringBeforeLast(' ', "").takeIf { it.length >= SESSION_TITLE_MAX / 2 } ?: cut
+    return word.trimEnd(' ', ',', '.', ';', ':') + "…"
+}
+
+internal fun isTitleGenerationFailure(text: String?): Boolean {
+    val t = text?.lowercase() ?: return false
+    return "title" in t && ("generat" in t || "auxiliary" in t)
 }

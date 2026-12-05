@@ -11,6 +11,7 @@ import com.m57.hermescontrol.ui.chat.StreamingState
 import com.m57.hermescontrol.ui.chat.VaultCodePromptUi
 import com.m57.hermescontrol.ui.chat.VaultSaveLoginPromptUi
 import com.m57.hermescontrol.ui.chat.VaultUnlockPromptUi
+import com.m57.hermescontrol.ui.chat.artifacts.ArtifactModel
 import com.m57.hermescontrol.ui.chat.messagesWithoutUnconfirmedReceipts
 import com.m57.hermescontrol.ui.chat.messagesWithoutUnsentQueue
 
@@ -40,6 +41,7 @@ data class TranscriptUiState(
     val isCompressing: Boolean,
     val compressionStatus: String?,
     val speakingMessageId: String?,
+    val preparingSpeechId: String? = null,
     val pendingSendStates: Map<String, PendingSendState> = emptyMap(),
 ) {
     companion object {
@@ -101,7 +103,8 @@ class TranscriptActions(
     val onOpenAttachment: (Attachment) -> Unit,
     val onSaveAttachment: (Attachment) -> Unit,
     val onImageClick: (ImageViewerModel) -> Unit,
-    val onRespondApproval: (action: String, requestId: String?) -> Unit,
+    val onArtifactClick: ((ArtifactModel) -> Unit)? = null,
+    val onRespondApproval: (action: String, requestId: String?, reason: String?) -> Unit,
     val onRespondClarify: (String) -> Unit,
     val onRespondClarifyBatch: (Map<String, String>) -> Unit,
     val onDismissClarify: () -> Unit,

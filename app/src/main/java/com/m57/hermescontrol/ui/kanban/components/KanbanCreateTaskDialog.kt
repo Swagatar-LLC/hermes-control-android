@@ -5,6 +5,8 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -18,8 +20,6 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
-import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExposedDropdownMenuAnchorType
@@ -28,11 +28,8 @@ import androidx.compose.material3.ExposedDropdownMenuDefaults
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -59,6 +56,11 @@ import com.m57.hermescontrol.ui.common.rememberSyncedTextFieldState
 import com.m57.hermescontrol.ui.kanban.KanbanModelOverride
 import com.m57.hermescontrol.ui.kanban.KanbanStatusConstraints
 import kotlinx.coroutines.launch
+import com.m57.hermescontrol.ui.common.ExpressiveButton as Button
+import com.m57.hermescontrol.ui.common.ExpressiveCircularProgressIndicator as CircularProgressIndicator
+import com.m57.hermescontrol.ui.common.ExpressiveOutlinedButton as OutlinedButton
+import com.m57.hermescontrol.ui.common.ExpressiveSwitch as Switch
+import com.m57.hermescontrol.ui.common.ExpressiveTextButton as TextButton
 
 private const val PARKED_VALUE = "__parked__"
 
@@ -265,24 +267,11 @@ fun KanbanCreateTaskDialog(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(modifier = Modifier.height(4.dp))
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                ) {
-                    listOf(
-                        0 to stringResource(R.string.kanban_priority_normal),
-                        1 to stringResource(R.string.kanban_priority_med),
-                        2 to stringResource(R.string.kanban_priority_high),
-                        3 to stringResource(R.string.kanban_priority_urgent),
-                    ).forEach { (pVal, label) ->
-                        FilterChip(
-                            selected = priority == pVal,
-                            onClick = { priority = pVal },
-                            label = { Text(label) },
-                            enabled = !isCreating,
-                        )
-                    }
-                }
+                KanbanPriorityChips(
+                    selected = priority,
+                    onSelect = { priority = it },
+                    enabled = !isCreating,
+                )
 
                 Spacer(modifier = Modifier.height(12.dp))
 
@@ -590,4 +579,33 @@ fun KanbanCreateTaskDialog(
             }
         },
     )
+}
+
+/** Priority chips wrap onto extra lines so every label stays fully visible at any width or font scale. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun KanbanPriorityChips(
+    selected: Int,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    FlowRow(
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        modifier = modifier.fillMaxWidth(),
+    ) {
+        listOf(
+            0 to stringResource(R.string.kanban_priority_normal),
+            1 to stringResource(R.string.kanban_priority_med),
+            2 to stringResource(R.string.kanban_priority_high),
+            3 to stringResource(R.string.kanban_priority_urgent),
+        ).forEach { (value, label) ->
+            FilterChip(
+                selected = selected == value,
+                onClick = { onSelect(value) },
+                label = { Text(label) },
+                enabled = enabled,
+            )
+        }
+    }
 }

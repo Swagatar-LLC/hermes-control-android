@@ -19,7 +19,6 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -27,8 +26,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.unit.dp
 import com.m57.hermescontrol.R
+import com.m57.hermescontrol.ui.common.ExpressiveIconButton as IconButton
 
 @Composable
 fun CompactSearchInput(
@@ -41,6 +42,8 @@ fun CompactSearchInput(
     val errorColor = MaterialTheme.colorScheme.error
     val outlineColor = if (isError) errorColor else MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)
 
+    // Value-based callback (value/onValueChange) compatibility boundary; keep BasicTextField(String) to preserve caller contract.
+    @Suppress("DEPRECATION")
     BasicTextField(
         value = value,
         onValueChange = onValueChange,
@@ -135,6 +138,9 @@ fun SearchBarRow(
                 text = countText,
                 style =
                     MaterialTheme.typography.bodySmall.copy(
+                        // Match counters like "3/12" are numeric runs: keep them LTR
+                        // so an RTL layout cannot flip the digits around the slash.
+                        textDirection = TextDirection.Ltr,
                         color =
                             if (isError) {
                                 MaterialTheme.colorScheme.error

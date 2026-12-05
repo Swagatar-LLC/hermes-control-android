@@ -27,6 +27,7 @@ import com.m57.hermescontrol.data.remote.GatewayFile
 import com.m57.hermescontrol.data.remote.GatewayFileClient
 import com.m57.hermescontrol.data.remote.GatewayFileResult
 import com.m57.hermescontrol.data.session.ActiveSessionHolder
+import com.m57.hermescontrol.data.session.DeletedSessionEvents
 import com.m57.hermescontrol.data.session.ProfileSwitchCoordinator
 import com.m57.hermescontrol.data.ws.ConnectionOperationParser
 import com.m57.hermescontrol.data.ws.ConnectionStatus
@@ -36,9 +37,12 @@ import com.m57.hermescontrol.data.ws.ModelCatalogStore
 import com.m57.hermescontrol.data.ws.SegmentStamp
 import com.m57.hermescontrol.data.ws.WsEvent
 import com.m57.hermescontrol.data.ws.WsMethods
+import com.m57.hermescontrol.data.ws.contract.ClarifyLockParams
+import com.m57.hermescontrol.data.ws.contract.ClarifyLockResult
 import com.m57.hermescontrol.data.ws.contract.ConfigSetParams
 import com.m57.hermescontrol.data.ws.contract.ProcessStopParams
 import com.m57.hermescontrol.data.ws.contract.ProcessStopResult
+import com.m57.hermescontrol.data.ws.contract.PromptImageRef
 import com.m57.hermescontrol.data.ws.contract.RpcMethods
 import com.m57.hermescontrol.data.ws.contract.SubagentInterruptParams
 import com.m57.hermescontrol.data.ws.contract.SubagentInterruptResult
@@ -107,12 +111,16 @@ class ChatViewModelTest {
 
     /** Counter used to generate unique WS request IDs. */
     private var reqCount = 0
+
+    /** Gateway HTTP staging double; by default the gateway refuses the size like a 413 would. */
+    private var fakeStager = FakeAttachmentStager()
     private val sentRequestMethods = mutableListOf<Pair<String, String>>()
 
     @Before
     fun setUp() {
         Dispatchers.setMain(testDispatcher)
         reqCount = 0
+        fakeStager = FakeAttachmentStager()
         sentRequestMethods.clear()
 
         mockkStatic(Log::class)
@@ -381,7 +389,7 @@ class ChatViewModelTest {
             val (vm, _) = createViewModelWithSession(sendStore = store)
             val refused = refuseOwnedSend(vm, store)
             val source = java.io.File(attachmentFilesDir, "chat-send/${refused.id}/0")
-            source.parentFile.mkdirs()
+            source.parentFile?.mkdirs()
             source.writeBytes(byteArrayOf(1, 2, 3))
             val sourceUri = mockk<Uri>()
             val snapshotUri = mockk<Uri>()
@@ -690,6 +698,53 @@ class ChatViewModelTest {
             assertTrue(sentRequestMethods.none { it.first == WsMethods.PROMPT_SUBMIT })
         }
 
+    /**
+     * A uiState write that lands while the WS reducer runs (e.g. context detail
+     * finishing on ioDispatcher) must survive; the reducer re-runs on the fresh state instead of overwriting it.
+     * The reducer resolves MEDIA: directives through GatewayFileClient.buildMediaUrl(), so
+     * that call is a deterministic interleaving point inside the reduction.
+     */
+    @Test
+    fun wsReducerResult_doesNotOverwriteConcurrentUiStateWrite() =
+        runTest(testDispatcher) {
+            val (viewModel, sessionId) = createViewModelWithSession()
+
+            @Suppress("UNCHECKED_CAST")
+            val uiStateFlow =
+                ChatViewModel::class.java
+                    .getDeclaredField("_uiState")
+                    .apply { isAccessible = true }
+                    .get(viewModel) as MutableStateFlow<ChatUiState>
+            var reducerMediaCalls = 0
+            mockkObject(com.m57.hermescontrol.data.remote.GatewayFileClient)
+            every {
+                com.m57.hermescontrol.data.remote.GatewayFileClient
+                    .buildMediaUrl(any(), any(), any(), any())
+            } answers {
+                if (reducerMediaCalls++ == 0) {
+                    uiStateFlow.value = uiStateFlow.value.copy(contextDetailError = "concurrent write")
+                }
+                "gw://${arg<String>(2)}"
+            }
+
+            mockEventsFlow.emit(
+                WsEvent.MessageComplete(
+                    text = "Mock ready\nMEDIA:/opt/data/mock.png",
+                    sessionId = sessionId,
+                ),
+            )
+            advanceUntilIdle()
+
+            val state = viewModel.uiState.value
+            assertEquals("concurrent write", state.contextDetailError)
+            // The first reduction lost its CAS to the concurrent write; the applied
+            // result came from a second reduction over the fresh state.
+            assertEquals(2, reducerMediaCalls)
+            val sealed = state.messages.singleOrNull { it.role == MessageRole.ASSISTANT }
+            assertEquals("Mock ready", sealed?.content)
+            assertEquals(listOf("gw:///opt/data/mock.png"), sealed?.attachments?.map { it.uri })
+        }
+
     @Test
     fun sharedContent_inChatWithConversation_opensNewChatAndKeepsQueuedAttachments() =
         runTest(testDispatcher) {
@@ -710,17 +765,10 @@ class ChatViewModelTest {
             )
             advanceUntilIdle()
 
-            // The old chat is left behind and the share waits for the new session.
-            assertEquals(creates + 1, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
-            assertNull(viewModel.uiState.value.pendingSharedText)
-            assertTrue(
-                viewModel.uiState.value.pendingAttachments
-                    .isEmpty(),
-            )
-
-            val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
-            mockEventsFlow.emit(WsEvent.RpcResult(createId, mapOf("session_id" to "session-456")))
-            advanceUntilIdle()
+            // The old chat is left behind; the new one opens as a draft (no session.create),
+            // and the shared content is applied to it right away.
+            assertEquals(creates, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+            assertTrue(viewModel.uiState.value.isDraftSession)
 
             val state = viewModel.uiState.value
             assertEquals("note", state.pendingSharedText)
@@ -778,6 +826,7 @@ class ChatViewModelTest {
             testDispatcher,
             historyDispatcher,
             sendStore,
+            attachmentStager = fakeStager,
         )
 
     /**
@@ -800,16 +849,18 @@ class ChatViewModelTest {
         mockEventsFlow.emit(WsEvent.GatewayReady(null))
         advanceUntilIdle()
 
-        // Emit SESSION_CREATE result (req-id-3 — after loadSessions and fetchCommandCatalog)
-        mockEventsFlow.emit(WsEvent.RpcResult("req-id-3", mapOf("session_id" to "session-123")))
+        // GatewayReady opens a draft without session.create; simulate the user's first action.
+        viewModel.mintDraftSession()
+        advanceUntilIdle()
+        val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
+        mockEventsFlow.emit(WsEvent.RpcResult(createId, mapOf("session_id" to "session-123")))
         advanceUntilIdle()
 
         // Sanity check: confirm the session was actually set
         val session = viewModel.uiState.value.currentSessionId
         checkNotNull(session) {
             "createViewModelWithSession: session was not set — " +
-                "req-id-3 did not match SESSION_CREATE. " +
-                "If the req sequence changed, update the RpcResult id here."
+                "the SESSION_CREATE result was not applied."
         }
 
         return Pair(viewModel, "session-123")
@@ -1270,10 +1321,11 @@ class ChatViewModelTest {
         }
 
     @Test
-    fun profileSwitch_endToEnd_recreatesFreshSessionInNewProfile() =
+    fun profileSwitch_endToEnd_opensFreshDraftInNewProfile() =
         runTest {
             val (viewModel, oldSessionId) = createViewModelWithSession()
             assertEquals(oldSessionId, viewModel.uiState.value.currentSessionId)
+            val createsBefore = sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE }
 
             // 1. Switch fires → stale conversation wiped.
             mockSwitchFlow.emit("meow")
@@ -1281,30 +1333,32 @@ class ChatViewModelTest {
             assertNull(viewModel.uiState.value.currentSessionId)
 
             // 2. The coordinator re-dials the socket: disconnect first (status
-            //    transition), then gateway.ready → handleGatewayReady:
-            //    loadSessions (req-id-4), fetchCommandCatalog (req-id-5),
-            //    then createNewSession (req-id-6) — desktop requestFreshSession.
-            //    (The first ready cycle consumed req-ids 1-3.)
+            //    transition), then gateway.ready → handleGatewayReady.
             mockConnectionStatus.value = ConnectionStatus.DISCONNECTED
             advanceUntilIdle()
             mockConnectionStatus.value = ConnectionStatus.CONNECTED
             mockEventsFlow.emit(WsEvent.GatewayReady(null))
             advanceUntilIdle()
 
-            // 3. Fresh session created → a NEW session id, not the old one.
-            //    createNewSession is the LAST WS send of the ready cycle, so
-            //    its id is the current counter value (robust against extra
-            //    sends from the reconnect path).
+            // 3. The new profile opens a draft: the old session is not resumed and a new one
+            //    is not created until the first message (no empty sessions in History).
+            assertNull(viewModel.uiState.value.currentSessionId)
+            assertTrue(viewModel.uiState.value.isDraftSession)
+            assertEquals(createsBefore, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+
+            // 4. The first action creates the session in the new profile.
+            viewModel.mintDraftSession()
+            advanceUntilIdle()
             mockEventsFlow.emit(
-                WsEvent.RpcResult("req-id-$reqCount", mapOf("session_id" to "session-meow")),
+                WsEvent.RpcResult(
+                    sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second,
+                    mapOf("session_id" to "session-meow"),
+                ),
             )
             advanceUntilIdle()
 
             assertEquals("session-meow", viewModel.uiState.value.currentSessionId)
             assertTrue(viewModel.uiState.value.currentSessionId != oldSessionId)
-            // The fresh session create goes through send() → WsProfileParams
-            // injects the active profile (the WS profile-scoping seam).
-            verify(atLeast = 1) { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) }
         }
 
     @Test
@@ -1352,6 +1406,51 @@ class ChatViewModelTest {
             advanceUntilIdle()
 
             assertEquals("runtime-branch", ActiveSessionHolder.activeSessionId.value)
+        }
+
+    @Test
+    fun authorityBranchReceiptResumesChildBeforeItBecomesReady() =
+        runTest {
+            coEvery { ApiClient.hermesApi.getSessionMessages("child", any(), any(), any(), any()) } returns
+                Response.success(
+                    SessionMessagesResponse(messages = emptyList(), pagination = PaginationInfo(order = "latest")),
+                )
+            val (viewModel, _) = createViewModelWithSession()
+            val captured = mutableListOf<Pair<String, Map<String, Any>>>()
+            every { HermesWsClient.send(any(), any(), any()) } answers {
+                val id = "req-${captured.size + 1}"
+                captured.add(arg<String>(0) to arg<Map<String, Any>>(1))
+                arg<((String) -> Unit)?>(2)?.invoke(id)
+                id
+            }
+            viewModel.sendMessage("/fork Child")
+            advanceUntilIdle()
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(
+                    "req-1",
+                    mapOf(
+                        "session_id" to "child",
+                        "stored_session_id" to "child",
+                        "branched_session_id" to "child",
+                        "title" to "Child",
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+            assertEquals("child", viewModel.uiState.value.currentSessionId)
+            assertEquals("child", ActiveSessionHolder.activeSessionId.value)
+            assertFalse(viewModel.uiState.value.isSessionReady)
+            val resumeIndex = captured.indexOfFirst { it.first == WsMethods.SESSION_RESUME }
+            assertTrue("Authority child needs a session.resume subscription", resumeIndex >= 0)
+            assertEquals(JsonPrimitive("child"), captured[resumeIndex].second["session_id"])
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(
+                    "req-${resumeIndex + 1}",
+                    mapOf("session_id" to "child", "resumed" to "child", "running" to false),
+                ),
+            )
+            advanceUntilIdle()
+            assertTrue(viewModel.uiState.value.isSessionReady)
         }
 
     @Test
@@ -1914,6 +2013,25 @@ class ChatViewModelTest {
             assertNotNull("selection must route through config.set key=model", call)
             assertEquals("gpt-4o --provider openai --session", call!!.second)
             assertEquals(sessionId, call.third)
+        }
+
+    @Test
+    fun testModelPickerSelection_appendsNoModelCommandBubble() =
+        runTest {
+            val (viewModel, _) = createViewModelWithSession()
+            every { HermesWsClient.send(RpcMethods.CONFIG_SET, any<ConfigSetParams>(), any()) } returns "req-cfg-1"
+
+            viewModel.sendSlashModel("openai", "gpt-4o")
+            advanceUntilIdle()
+
+            verify { HermesWsClient.send(RpcMethods.CONFIG_SET, any<ConfigSetParams>(), any()) }
+            val commandBubbles =
+                viewModel.uiState.value.messages
+                    .filter { it.role == MessageRole.USER && it.content.startsWith("/model") }
+            assertTrue(
+                "a picker selection must not post a /model user message: $commandBubbles",
+                commandBubbles.isEmpty(),
+            )
         }
 
     @Test
@@ -2563,19 +2681,21 @@ class ChatViewModelTest {
         }
 
     @Test
-    fun testAlreadyConnectedOnLaunch_createsSession() =
+    fun testAlreadyConnectedOnLaunch_opensDraft() =
         runTest {
             mockConnectionStatus.value = ConnectionStatus.CONNECTED
 
-            createViewModel()
+            val viewModel = createViewModel()
             advanceUntilIdle()
 
             verify { HermesWsClient.send(WsMethods.SESSION_LIST, any(), any()) }
-            verify { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) }
+            // A new chat is a draft: the first message creates the session.
+            verify(inverse = true) { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) }
+            assertTrue(viewModel.uiState.value.isDraftSession)
         }
 
     @Test
-    fun testGatewayReady_createsSessionIfNoneExists() =
+    fun testGatewayReady_opensDraftIfNoneExists() =
         runTest {
             val viewModel = createViewModel()
             advanceUntilIdle()
@@ -2585,8 +2705,9 @@ class ChatViewModelTest {
             advanceUntilIdle()
 
             verify { HermesWsClient.send(WsMethods.SESSION_LIST, any(), any()) }
-            verify { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) }
+            verify(inverse = true) { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) }
             assertTrue(viewModel.uiState.value.isConnected)
+            assertTrue(viewModel.uiState.value.isDraftSession)
         }
 
     @Test
@@ -2647,9 +2768,11 @@ class ChatViewModelTest {
             mockEventsFlow.emit(WsEvent.GatewayReady(null))
             advanceUntilIdle()
 
-            // GatewayReady sends SESSION_LIST (req-id-1), COMMANDS_CATALOG (req-id-2),
-            // then SESSION_CREATE (req-id-3)
-            mockEventsFlow.emit(WsEvent.RpcResult("req-id-3", mapOf("session_id" to "session-123")))
+            // GatewayReady opens a draft; the first action creates the session.
+            viewModel.mintDraftSession()
+            advanceUntilIdle()
+            val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
+            mockEventsFlow.emit(WsEvent.RpcResult(createId, mapOf("session_id" to "session-123")))
             advanceUntilIdle()
 
             assertEquals("session-123", viewModel.uiState.value.currentSessionId)
@@ -3038,6 +3161,168 @@ class ChatViewModelTest {
             )
         }
 
+    @Test
+    fun sessionInfoRunningFalseClearsAPendingTypingTailWithoutMessageComplete() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+
+            mockEventsFlow.emit(WsEvent.MessageStart(sessionId))
+            mockEventsFlow.emit(WsEvent.MessageToken("Completed answer", sessionId))
+            advanceUntilIdle()
+            assertTrue(viewModel.uiState.value.isAgentTyping)
+            val streamingMessage = viewModel.streamingState.value.streamingMessage
+            assertEquals("Completed answer", streamingMessage?.content)
+
+            mockEventsFlow.emit(WsEvent.SessionInfo(mapOf("running" to false), sessionId))
+            advanceUntilIdle()
+
+            assertFalse(viewModel.uiState.value.isAgentTyping)
+            assertNull(viewModel.streamingState.value.streamingMessage)
+            val messages = viewModel.uiState.value.messages
+            val lastMessage = messages.last()
+            assertEquals("Completed answer", lastMessage.content)
+        }
+
+    @Test
+    fun sessionInfoRunningTrueRestoresTypingAfterAMidTurnResume() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+
+            mockEventsFlow.emit(WsEvent.SessionInfo(mapOf("running" to true), sessionId))
+            advanceUntilIdle()
+
+            assertTrue(viewModel.uiState.value.isAgentTyping)
+        }
+
+    @Test
+    fun lateMessageCompleteAfterIdleSessionInfoReusesTheSealedRow() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+
+            mockEventsFlow.emit(WsEvent.MessageStart(sessionId))
+            mockEventsFlow.emit(WsEvent.MessageToken("Completed answer", sessionId))
+            advanceUntilIdle()
+
+            mockEventsFlow.emit(WsEvent.SessionInfo(mapOf("running" to false), sessionId))
+            mockEventsFlow.emit(WsEvent.MessageComplete("Completed answer", sessionId))
+            advanceUntilIdle()
+
+            val assistantMessages =
+                viewModel.uiState.value.messages.filter { message ->
+                    message.role == MessageRole.ASSISTANT
+                }
+            assertEquals(1, assistantMessages.size)
+            assertEquals("Completed answer", assistantMessages.single().content)
+            assertNull(viewModel.streamingState.value.streamingMessage)
+        }
+
+    @Test
+    fun reconnectResumeRunningFalseClearsTheStaleTypingTail() =
+        runTest {
+            stubEmptySessionRests("session-123")
+            val (viewModel, sessionId) = createViewModelWithSession()
+
+            mockEventsFlow.emit(WsEvent.MessageStart(sessionId))
+            mockEventsFlow.emit(WsEvent.MessageToken("Completed answer", sessionId))
+            advanceUntilIdle()
+            assertTrue(viewModel.uiState.value.isAgentTyping)
+
+            mockConnectionStatus.value = ConnectionStatus.RECONNECTING
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            val resumeId = sentRequestMethods.last { it.first == WsMethods.SESSION_RESUME }.second
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(
+                    resumeId,
+                    mapOf(
+                        "session_id" to "runtime-123",
+                        "resumed" to sessionId,
+                        "running" to false,
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+
+            assertFalse(viewModel.uiState.value.isAgentTyping)
+            assertNull(viewModel.streamingState.value.streamingMessage)
+        }
+
+    @Test
+    fun sessionInfoRunningTrueDoesNotRearmTypingUnderAnOpenApprovalCard() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+
+            mockEventsFlow.emit(
+                WsEvent.ApprovalRequest(
+                    command = "rm -rf build",
+                    description = "The agent wants to execute: rm -rf build",
+                    patternKeys = listOf("shell:rm"),
+                    sessionId = sessionId,
+                    requestId = "approval-1",
+                ),
+            )
+            advanceUntilIdle()
+            assertFalse(viewModel.uiState.value.isAgentTyping)
+
+            mockEventsFlow.emit(WsEvent.SessionInfo(mapOf("running" to true), sessionId))
+            advanceUntilIdle()
+
+            assertFalse(viewModel.uiState.value.isAgentTyping)
+        }
+
+    @Test
+    fun reconnectResumeRunningTrueWithPendingApprovalDoesNotRearmTyping() =
+        runTest {
+            stubEmptySessionRests("session-123")
+            val (viewModel, sessionId) = createViewModelWithSession()
+
+            // A settled turn gives the session server presence, so reconnect resumes it.
+            mockEventsFlow.emit(WsEvent.MessageStart(sessionId))
+            mockEventsFlow.emit(WsEvent.MessageComplete("Done", sessionId))
+            // The approval card is already on screen, so resume does not re-surface it.
+            mockEventsFlow.emit(
+                WsEvent.ApprovalRequest(
+                    command = "rm -rf build",
+                    description = "The agent wants to execute: rm -rf build",
+                    patternKeys = listOf("shell:rm"),
+                    sessionId = sessionId,
+                    requestId = "approval-1",
+                ),
+            )
+            advanceUntilIdle()
+            assertFalse(viewModel.uiState.value.isAgentTyping)
+
+            mockConnectionStatus.value = ConnectionStatus.RECONNECTING
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            val resumeId = sentRequestMethods.last { it.first == WsMethods.SESSION_RESUME }.second
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(
+                    resumeId,
+                    mapOf(
+                        "session_id" to "runtime-123",
+                        "resumed" to sessionId,
+                        "running" to true,
+                        "pending_approval" to
+                            mapOf(
+                                "request_id" to "approval-1",
+                                "command" to "rm -rf build",
+                                "description" to "The agent wants to execute: rm -rf build",
+                            ),
+                    ),
+                ),
+            )
+            advanceUntilIdle()
+
+            assertFalse(viewModel.uiState.value.isAgentTyping)
+        }
+
     // ── Clarify tests ────────────────────────────────────────────────────────
 
     @Test
@@ -3334,6 +3619,311 @@ class ChatViewModelTest {
             assertNull(viewModel.uiState.value.clarifyRequest)
         }
 
+    // ── #1779: an answered or closed clarify never comes back ────────────────
+
+    private fun singleClarifyServerRequest(
+        id: String,
+        sessionId: String,
+        answers: Map<String, Any?>? = null,
+        replayed: Boolean = false,
+    ) = WsEvent.ServerRequest(
+        id = id,
+        method = "clarify",
+        params =
+            buildMap {
+                put("session_id", sessionId)
+                put(
+                    "questions",
+                    listOf(mapOf("qid" to "q0", "question" to "Fix now?", "choices" to listOf("Yes", "No"))),
+                )
+                if (answers != null) put("answers", answers)
+            },
+        replayed = replayed,
+    )
+
+    // #1815: the batch card goes away on submit, and a replay while the locks are in flight
+    // (reconnect, resume, events.since) does not bring it back.
+    @Test
+    fun clarify1815_batchCardClearsOnSubmitAndReplayInFlightStaysHidden() =
+        runTest {
+            every { HermesWsClient.canonicalClarifyBatch } returns true
+            val lockReply = CompletableDeferred<ClarifyLockResult>()
+            val locks = mutableListOf<String>()
+            coEvery { HermesWsClient.call(RpcMethods.CLARIFY_LOCK, any(), any(), any()) } coAnswers {
+                val params = secondArg<ClarifyLockParams>()
+                locks.add(params.questionId)
+                if (params.questionId == "q1") {
+                    lockReply.await()
+                } else {
+                    ClarifyLockResult(status = "ok", remaining = listOf("q1"))
+                }
+            }
+            val (viewModel, sessionId) = createViewModelWithSession()
+            val batch =
+                { replayed: Boolean ->
+                    WsEvent.ServerRequest(
+                        id = "srq-1815",
+                        method = "clarify",
+                        params =
+                            mapOf(
+                                "session_id" to sessionId,
+                                "questions" to
+                                    listOf(
+                                        mapOf("qid" to "q0", "question" to "First?", "choices" to listOf("A", "B")),
+                                        mapOf("qid" to "q1", "question" to "Second?", "choices" to listOf("C", "D")),
+                                    ),
+                            ),
+                        replayed = replayed,
+                    )
+                }
+            mockEventsFlow.emit(batch(false))
+            advanceUntilIdle()
+            assertEquals(
+                "srq-1815",
+                viewModel.uiState.value.clarifyRequest
+                    ?.serverRequestId,
+            )
+
+            viewModel.respondToClarifyBatch(mapOf("q0" to "A", "q1" to "C"))
+            advanceUntilIdle()
+            // The last lock is still in flight: the card is already gone.
+            assertEquals(listOf("q0", "q1"), locks)
+            assertNull(viewModel.uiState.value.clarifyRequest)
+            assertTrue(viewModel.uiState.value.isAgentTyping)
+
+            mockEventsFlow.emit(batch(true))
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+
+            lockReply.complete(ClarifyLockResult(status = "ok", remaining = emptyList()))
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+            assertEquals(
+                DisplayKind.CLARIFY_RESPONSE,
+                viewModel.uiState.value.messages
+                    .last()
+                    .displayKind,
+            )
+
+            // After settle, a late replay is blocked by the settled set.
+            mockEventsFlow.emit(batch(true))
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+        }
+
+    @Test
+    fun clarify1779_answeredServerRequestReplayDoesNotRecreateCard() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            mockEventsFlow.emit(singleClarifyServerRequest("srq-1779-a", sessionId))
+            advanceUntilIdle()
+            assertEquals(
+                "srq-1779-a",
+                viewModel.uiState.value.clarifyRequest
+                    ?.serverRequestId,
+            )
+
+            viewModel.respondToClarify("Yes")
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+            assertTrue(viewModel.uiState.value.isAgentTyping)
+
+            // Reconnect / resume / events.since replays the request before the server closed it.
+            mockEventsFlow.emit(singleClarifyServerRequest("srq-1779-a", sessionId, replayed = true))
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+            assertTrue(viewModel.uiState.value.isAgentTyping)
+        }
+
+    @Test
+    fun clarify1779_resolvedCancelClearsCardAndBlocksReplay() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            mockEventsFlow.emit(singleClarifyServerRequest("srq-1779-b", sessionId))
+            advanceUntilIdle()
+            mockEventsFlow.emit(
+                WsEvent.ServerRequestCancelled(
+                    id = "srq-1779-b",
+                    method = "clarify",
+                    reason = "resolved",
+                    sessionId = sessionId,
+                ),
+            )
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+
+            mockEventsFlow.emit(singleClarifyServerRequest("srq-1779-b", sessionId, replayed = true))
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+        }
+
+    @Test
+    fun clarify1779_replayWithEveryQuestionAnsweredShowsNoCard() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            // A null answer is a skipped question: still answered.
+            mockEventsFlow.emit(
+                WsEvent.ServerRequest(
+                    id = "srq-1779-c",
+                    method = "clarify",
+                    params =
+                        mapOf(
+                            "session_id" to sessionId,
+                            "questions" to
+                                listOf(
+                                    mapOf("qid" to "q0", "question" to "First?"),
+                                    mapOf("qid" to "q1", "question" to "Second?"),
+                                ),
+                            "answers" to mapOf("q0" to "yes", "q1" to null),
+                        ),
+                    replayed = true,
+                ),
+            )
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+        }
+
+    @Test
+    fun clarify1779_clarifySettledClearsCardAndBlocksReplay() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            val request =
+                WsEvent.ClarifyRequest(
+                    text = "Fix now?",
+                    options = listOf("Yes", "No"),
+                    clarifyId = "prompt-1779",
+                    sessionId = sessionId,
+                    executionGeneration = 3,
+                )
+            mockEventsFlow.emit(request)
+            advanceUntilIdle()
+            assertEquals(
+                "prompt-1779",
+                viewModel.uiState.value.clarifyRequest
+                    ?.clarifyId,
+            )
+
+            mockEventsFlow.emit(WsEvent.ClarifyExpire("prompt-1779", sessionId, settled = true))
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+
+            // Event catch-up replays the original request.
+            mockEventsFlow.emit(request)
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+        }
+
+    @Test
+    fun clarify1779_canonicalPromptRespondsWithExactCanonicalParams() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            mockEventsFlow.emit(
+                WsEvent.ClarifyRequest(
+                    text = "Fix now?",
+                    options = listOf("Yes", "No"),
+                    clarifyId = "prompt-7",
+                    sessionId = sessionId,
+                    executionGeneration = 7,
+                ),
+            )
+            advanceUntilIdle()
+
+            viewModel.respondToClarify("Yes")
+            advanceUntilIdle()
+
+            assertNull(viewModel.uiState.value.clarifyRequest)
+            verify {
+                HermesWsClient.send(
+                    method = WsMethods.CLARIFY_RESPOND,
+                    params =
+                        mapOf(
+                            "session_id" to sessionId,
+                            "execution_generation" to 7,
+                            "prompt_id" to "prompt-7",
+                            "answer" to "Yes",
+                        ),
+                    onSent = any(),
+                )
+            }
+
+            mockEventsFlow.emit(
+                WsEvent.SessionInfo(
+                    mapOf(
+                        "pending_clarify" to
+                            mapOf(
+                                "prompt_id" to "prompt-7",
+                                "execution_generation" to 7,
+                                "question" to "Fix now?",
+                            ),
+                    ),
+                    sessionId,
+                ),
+            )
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+        }
+
+    @Test
+    fun clarify1779_canonicalPromptDismissSendsEmptyAnswer() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            mockEventsFlow.emit(
+                WsEvent.ClarifyRequest(
+                    text = "Fix now?",
+                    options = listOf("Yes", "No"),
+                    clarifyId = "prompt-8",
+                    sessionId = sessionId,
+                    executionGeneration = 2,
+                ),
+            )
+            advanceUntilIdle()
+
+            viewModel.dismissClarify()
+            advanceUntilIdle()
+
+            assertNull(viewModel.uiState.value.clarifyRequest)
+            verify {
+                HermesWsClient.send(
+                    method = WsMethods.CLARIFY_RESPOND,
+                    params =
+                        mapOf(
+                            "session_id" to sessionId,
+                            "execution_generation" to 2,
+                            "prompt_id" to "prompt-8",
+                            "answer" to "",
+                        ),
+                    onSent = any(),
+                )
+            }
+        }
+
+    @Test
+    fun clarify1779_answeredLegacyPendingClarifyIsNotReSurfaced() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            mockEventsFlow.emit(WsEvent.ClarifyRequest("Pick:", listOf("A", "B"), "clarify-1779"))
+            advanceUntilIdle()
+            viewModel.respondToClarify("A")
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+
+            mockEventsFlow.emit(
+                WsEvent.SessionInfo(
+                    mapOf(
+                        "pending_clarify" to
+                            mapOf(
+                                "request_id" to "clarify-1779",
+                                "question" to "Pick:",
+                                "choices" to listOf("A", "B"),
+                            ),
+                    ),
+                    sessionId,
+                ),
+            )
+            advanceUntilIdle()
+            assertNull(viewModel.uiState.value.clarifyRequest)
+        }
+
     @Test
     fun testClarifyRequestCustomResponse() =
         runTest {
@@ -3532,57 +4122,466 @@ class ChatViewModelTest {
         }
 
     @Test
-    fun sendOriginalRejectsAnOversizedPhotoBeforeReadingAndKeepsTheChoice() =
+    fun sendOriginalOversizedPhotoIsStagedUnchangedOverHttp() =
         runTest {
-            val (viewModel, _) = createViewModelWithSession()
-            val resolver = mockk<ContentResolver>()
-            every { app.contentResolver } returns resolver
-            viewModel.addAttachment("content://photo", "camera.jpg", "image/jpeg", MAX_CHAT_ATTACHMENT_BYTES + 1)
+            val (viewModel, sessionId) = createViewModelWithSession()
+            val uriString = "content://photo/original"
+            stubOversizedStream(uriString)
+            fakeStager.result = {
+                GatewayStageResult.Staged(
+                    GatewayStagedAttachment("/srv/hermes/images/original.jpg", cleanupPath = null),
+                )
+            }
+            val attachRequest = slot<Map<String, Any>>()
+            every { HermesWsClient.request(WsMethods.IMAGE_ATTACH, capture(attachRequest), any()) } returns
+                CompletableDeferred<Any?>(mapOf("attached" to true))
+
+            viewModel.addAttachment(uriString, "camera.jpg", "image/jpeg", MAX_CHAT_ATTACHMENT_BYTES + 1)
             viewModel.setAttachmentSendOriginal(0, true)
-            assertFalse(viewModel.sendMessage("Original details"))
+            assertTrue(viewModel.sendMessage("Original details"))
             advanceUntilIdle()
-            assertTrue(
-                viewModel.uiState.value.pendingAttachments
-                    .single()
-                    .sendOriginal,
+
+            assertEquals(listOf("camera.jpg"), fakeStager.staged)
+            assertEquals(
+                "/srv/hermes/images/original.jpg",
+                (attachRequest.captured["path"] as JsonPrimitive).content,
             )
-            assertTrue(
-                viewModel.uiState.value.errorMessage
-                    ?.contains("too large") == true,
-            )
-            verify(exactly = 0) { resolver.openInputStream(any()) }
+            verify(exactly = 1) { HermesWsClient.sendMessage(sessionId, "Original details", any(), any()) }
         }
 
     @Test
-    fun sendMessage_mixedAttachmentsWithOversizedFileAreRejectedBeforeReading() =
+    fun sendMessage_declaredOversizedFileIsNotRejectedLocally() =
         runTest {
-            val (viewModel, _) = createViewModelWithSession()
-            val contentResolver = mockk<ContentResolver>()
-            every { app.contentResolver } returns contentResolver
+            val (viewModel, sessionId) = createViewModelWithSession()
+            stubContentStream("content://declared/archive") { "tiny".byteInputStream() }
+            every { HermesWsClient.request(WsMethods.FILE_ATTACH, any(), any()) } returns
+                CompletableDeferred<Any?>(mapOf("ref_text" to "@file:attachments/archive.zip"))
 
             viewModel.addAttachment(
-                uri = "content://image/photo",
-                name = "photo.jpg",
-                mimeType = "image/jpeg",
-                size = 1024,
-            )
-            viewModel.addAttachment(
-                uri = "content://oversized/archive",
+                uri = "content://declared/archive",
                 name = "archive.zip",
                 mimeType = "application/zip",
                 size = MAX_CHAT_ATTACHMENT_BYTES + 1,
             )
 
-            assertFalse(viewModel.sendMessage("Inspect this archive"))
+            assertTrue(viewModel.sendMessage("Inspect this archive"))
             advanceUntilIdle()
 
-            assertEquals(2, viewModel.uiState.value.pendingAttachments.size)
-            assertNull(viewModel.uiState.value.composerTextToRestore)
+            assertTrue(fakeStager.staged.isEmpty())
+            verify(exactly = 1) {
+                HermesWsClient.sendMessage(
+                    sessionId,
+                    "@file:attachments/archive.zip\n\nInspect this archive",
+                    any(),
+                    any(),
+                )
+            }
+        }
+
+    @Test
+    fun sendMessage_largeFileIsStagedOverHttpAndAttachedByGatewayPath() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            val uriString = "content://large/report"
+            stubOversizedStream(uriString)
+            fakeStager.result = {
+                GatewayStageResult.Staged(
+                    GatewayStagedAttachment(
+                        path = "/srv/home/.hermes-mobile-uploads/u1/report.pdf",
+                        cleanupPath = "/srv/home/.hermes-mobile-uploads/u1",
+                    ),
+                )
+            }
+            val attachRequest = slot<Map<String, Any>>()
+            every { HermesWsClient.request(WsMethods.FILE_ATTACH, capture(attachRequest), any()) } returns
+                CompletableDeferred<Any?>(
+                    mapOf("ref_text" to "@file:attachments/report.pdf", "uploaded" to true),
+                )
+
+            viewModel.addAttachment(uriString, "report.pdf", "application/pdf", MAX_CHAT_ATTACHMENT_BYTES + 1)
+            viewModel.sendMessage("Summarize")
+            advanceUntilIdle()
+
+            assertEquals(listOf("report.pdf"), fakeStager.staged)
+            assertEquals(
+                "/srv/home/.hermes-mobile-uploads/u1/report.pdf",
+                (attachRequest.captured["path"] as JsonPrimitive).content,
+            )
+            assertEquals(sessionId, (attachRequest.captured["session_id"] as JsonPrimitive).content)
+            assertFalse(attachRequest.captured.containsKey("data_url"))
+            verify(exactly = 1) {
+                HermesWsClient.sendMessage(sessionId, "@file:attachments/report.pdf\n\nSummarize", any(), any())
+            }
+            // The gateway copied the file into the session, so the staging directory goes.
+            assertEquals(listOf("/srv/home/.hermes-mobile-uploads/u1"), fakeStager.discarded)
+            assertNull(viewModel.uiState.value.errorMessage)
+        }
+
+    @Test
+    fun sendMessage_stagedFileReferencedInPlaceIsKept() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            val uriString = "content://large/in-place"
+            stubOversizedStream(uriString)
+            fakeStager.result = {
+                GatewayStageResult.Staged(
+                    GatewayStagedAttachment(
+                        path = "/srv/home/.hermes-mobile-uploads/u2/data.csv",
+                        cleanupPath = "/srv/home/.hermes-mobile-uploads/u2",
+                    ),
+                )
+            }
+            every { HermesWsClient.request(WsMethods.FILE_ATTACH, any(), any()) } returns
+                CompletableDeferred<Any?>(
+                    mapOf("ref_text" to "@file:.hermes-mobile-uploads/u2/data.csv", "uploaded" to false),
+                )
+
+            viewModel.addAttachment(uriString, "data.csv", "text/csv", MAX_CHAT_ATTACHMENT_BYTES + 1)
+            viewModel.sendMessage("Plot it")
+            advanceUntilIdle()
+
+            verify(exactly = 1) {
+                HermesWsClient.sendMessage(
+                    sessionId,
+                    "@file:.hermes-mobile-uploads/u2/data.csv\n\nPlot it",
+                    any(),
+                    any(),
+                )
+            }
+            assertTrue(fakeStager.discarded.isEmpty())
+        }
+
+    @Test
+    fun sendMessage_largeImageIsUploadedAndAttachedByPath() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            val uriString = "content://large/photo"
+            stubOversizedStream(uriString)
+            fakeStager.result = {
+                GatewayStageResult.Staged(
+                    GatewayStagedAttachment(path = "/srv/hermes/images/dashboard_photo.webp", cleanupPath = null),
+                )
+            }
+            val attachRequest = slot<Map<String, Any>>()
+            every { HermesWsClient.request(WsMethods.IMAGE_ATTACH, capture(attachRequest), any()) } returns
+                CompletableDeferred<Any?>(mapOf("attached" to true))
+
+            // WebP is never re-encoded on the phone, so its original bytes go to the gateway.
+            viewModel.addAttachment(uriString, "photo.webp", "image/webp", MAX_CHAT_ATTACHMENT_BYTES + 1)
+            viewModel.sendMessage("What is this?")
+            advanceUntilIdle()
+
+            assertEquals(
+                "/srv/hermes/images/dashboard_photo.webp",
+                (attachRequest.captured["path"] as JsonPrimitive).content,
+            )
+            verify(exactly = 0) { HermesWsClient.request(WsMethods.IMAGE_ATTACH_BYTES, any(), any()) }
+            verify(exactly = 1) { HermesWsClient.sendMessage(sessionId, "What is this?", any(), any()) }
+            assertTrue(fakeStager.discarded.isEmpty())
+        }
+
+    @Test
+    fun sendMessage_authorityLargeImageSubmitsTheHttpUploadRefWithoutLegacyAttach() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            every { HermesWsClient.sessionAuthority } returns true
+            val uri = "content://large/authority-photo"
+            val path = "/srv/hermes/cache/images/dashboard_photo.webp"
+            stubOversizedStream(uri)
+            fakeStager.result = {
+                GatewayStageResult.Staged(GatewayStagedAttachment(path, cleanupPath = null, mimeType = "image/webp"))
+            }
+            every { HermesWsClient.sendMessageWithImages(any(), any(), any(), any(), any(), any()) } returns
+                "prompt-image"
+
+            viewModel.addAttachment(uri, "photo.webp", "image/webp", MAX_CHAT_ATTACHMENT_BYTES + 1)
+            assertTrue(viewModel.sendMessage("What is this?"))
+            advanceUntilIdle()
+
+            val expectedSubmissionId =
+                viewModel.uiState.value.messages
+                    .last { it.role == MessageRole.USER }
+                    .id
+            assertEquals(listOf("photo.webp"), fakeStager.staged)
+            verify(exactly = 0) { HermesWsClient.request(WsMethods.IMAGE_ATTACH, any(), any()) }
+            verify(exactly = 0) { HermesWsClient.request(WsMethods.IMAGE_ATTACH_BYTES, any(), any()) }
+            verify(exactly = 1) {
+                HermesWsClient.sendMessageWithImages(
+                    sessionId,
+                    "What is this?",
+                    listOf(PromptImageRef(path, "image/webp")),
+                    any(),
+                    false,
+                    expectedSubmissionId,
+                )
+            }
+            assertTrue(fakeStager.discarded.isEmpty())
+            assertNull(viewModel.uiState.value.errorMessage)
+        }
+
+    @Test
+    fun sendMessage_authorityInlineImageWaitsForRefBeforeSubmittingImageOnlyTurn() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            every { HermesWsClient.sessionAuthority } returns true
+            val uri = "content://inline/authority-photo"
+            val path = "/srv/hermes/cache/images/upload_photo.png"
+            stubContentStream(uri) { "photo".byteInputStream() }
+            val staged = CompletableDeferred<Any?>()
+            every { HermesWsClient.request(WsMethods.IMAGE_ATTACH_BYTES, any(), any()) } returns staged
+            every { HermesWsClient.sendMessageWithImages(any(), any(), any(), any(), any(), any()) } returns
+                "prompt-image"
+
+            // The server MIME, not the MIME declared by the picker, is the canonical ref.
+            viewModel.addAttachment(uri, "photo.webp", "image/webp", 5)
+            assertTrue(viewModel.sendMessage(""))
+            advanceUntilIdle()
+            verify(exactly = 1) { HermesWsClient.request(WsMethods.IMAGE_ATTACH_BYTES, any(), any()) }
+            verify(exactly = 0) { HermesWsClient.sendMessageWithImages(any(), any(), any(), any(), any(), any()) }
+
+            staged.complete(mapOf("attached" to true, "path" to path, "mime" to "image/png"))
+            advanceUntilIdle()
+
+            val expectedSubmissionId =
+                viewModel.uiState.value.messages
+                    .last { it.role == MessageRole.USER }
+                    .id
+            verify(exactly = 1) {
+                HermesWsClient.sendMessageWithImages(
+                    sessionId,
+                    "",
+                    listOf(PromptImageRef(path, "image/png")),
+                    any(),
+                    false,
+                    expectedSubmissionId,
+                )
+            }
+            verify(exactly = 0) { HermesWsClient.sendMessage(any(), any(), any(), any()) }
+            assertNull(viewModel.uiState.value.errorMessage)
+        }
+
+    @Test
+    fun sendMessage_authorityInlineImageWithoutRefDoesNotSendTextOnly() =
+        runTest {
+            val (viewModel, _) = createViewModelWithSession()
+            every { HermesWsClient.sessionAuthority } returns true
+            val uri = "content://inline/missing-ref"
+            stubContentStream(uri) { "photo".byteInputStream() }
+            every { HermesWsClient.request(WsMethods.IMAGE_ATTACH_BYTES, any(), any()) } returns
+                CompletableDeferred<Any?>(mapOf("attached" to true))
+
+            viewModel.addAttachment(uri, "photo.webp", "image/webp", 5)
+            assertTrue(viewModel.sendMessage("Read this"))
+            advanceUntilIdle()
+
+            verify(exactly = 1) { HermesWsClient.request(WsMethods.IMAGE_ATTACH_BYTES, any(), any()) }
+            verify(exactly = 0) { HermesWsClient.sendMessageWithImages(any(), any(), any(), any(), any(), any()) }
+            verify(exactly = 0) { HermesWsClient.sendMessage(any(), any(), any(), any()) }
+            assertEquals("Upload failed: photo.webp", viewModel.uiState.value.errorMessage)
+        }
+
+    @Test
+    fun sendMessage_authorityImageOnlyTurnReconcilesReceiptAndHidesPersistedSuffixOnSync() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            every { HermesWsClient.sessionAuthority } returns true
+            every { AuthManager.isGatedMode() } returns false
+            val uri = "content://inline/reconcile-photo"
+            val path = "/srv/hermes/cache/documents/native-inputs/abc/upload_photo.png"
+            stubContentStream(uri) { "photo".byteInputStream() }
+            every { HermesWsClient.request(WsMethods.IMAGE_ATTACH_BYTES, any(), any()) } returns
+                CompletableDeferred<Any?>(mapOf("attached" to true, "path" to path, "mime" to "image/png"))
+            var submittedId: String? = null
+            every { HermesWsClient.sendMessageWithImages(any(), any(), any(), any(), any(), any()) } answers {
+                submittedId = arg(5)
+                val onSent = arg<((String) -> Unit)?>(3)
+                onSent?.invoke("req-img-reconcile")
+                "req-img-reconcile"
+            }
+
+            viewModel.addAttachment(uri, "photo.png", "image/png", 5)
+            assertTrue(viewModel.sendMessage(""))
+            advanceUntilIdle()
+
+            val submissionId = requireNotNull(submittedId)
+            // Session-authority prompt.submit returns an admission receipt without user_row_id.
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(
+                    id = "req-img-reconcile",
+                    result = mapOf("status" to "queued", "admission_id" to "adm-1"),
+                ),
+            )
+            advanceUntilIdle()
+
+            coEvery {
+                ApiClient.hermesApi.getSessionMessages(sessionId, any(), any(), any(), any())
+            } returns
+                Response.success(
+                    SessionMessagesResponse(
+                        messages =
+                            listOf(
+                                SessionMessage(
+                                    id = 3,
+                                    role = "user",
+                                    content =
+                                        JsonPrimitive(
+                                            "What do you see in this image?\n\n[Image attached at: $path]\n[screenshot]",
+                                        ),
+                                    display_metadata =
+                                        buildJsonObject {
+                                            put("submission_id", submissionId)
+                                        },
+                                ),
+                                SessionMessage(
+                                    id = 4,
+                                    role = "assistant",
+                                    content = JsonPrimitive("OCR read from the photo: KESTREL"),
+                                ),
+                            ),
+                        pagination = PaginationInfo(limit = 50, offset = 0, order = "latest", returned = 2),
+                    ),
+                )
+
+            mockEventsFlow.emit(WsEvent.MessageStart(sessionId))
+            mockEventsFlow.emit(WsEvent.MessageComplete("OCR read from the photo: KESTREL", sessionId))
+            advanceUntilIdle()
+
+            // Receipt must be retired cleanly, never demoted to UNKNOWN.
+            assertEquals(
+                "error=${viewModel.uiState.value.errorMessage}",
+                emptyList<PendingSend>(),
+                viewModel.uiState.value.pendingSends,
+            )
+            val userMessages =
+                viewModel.uiState.value.messages
+                    .filter { it.role == MessageRole.USER }
+            assertEquals(1, userMessages.size)
+            val userMessage = userMessages.single()
+            assertEquals(submissionId, userMessage.id)
+            assertEquals("upload_photo.png", userMessage.attachments?.singleOrNull()?.name)
+            assertEquals("", hideImageRefLines(userMessage.content))
+            assertFalse(userMessage.content.contains("[Image attached at:"))
+            assertFalse(userMessage.content.contains("[screenshot]"))
+        }
+
+    @Test
+    fun sendMessage_failedGatewayUploadIsRejectedWithoutGhostMessage() =
+        runTest {
+            val (viewModel, sessionId) = createViewModelWithSession()
+            val persistedBeforeSend = fakeRepo.dao.count()
+            val uriString = "content://large/offline"
+            stubOversizedStream(uriString)
+            fakeStager.result = { GatewayStageResult.Failed("Network connection failure: reset") }
+
+            viewModel.addAttachment(uriString, "offline.bin", "application/octet-stream", 0)
+            viewModel.sendMessage("Inspect upload")
+            advanceUntilIdle()
+
+            // Like an unreadable attachment: a rejected, retryable receipt and no ghost bubble.
+            assertEquals(persistedBeforeSend, fakeRepo.dao.count())
+            assertFalse(
+                viewModel.uiState.value.messages
+                    .any { it.content == "Inspect upload" },
+            )
             assertTrue(
                 viewModel.uiState.value.errorMessage
-                    ?.contains("too large") == true,
+                    ?.startsWith("Upload failed: offline.bin") == true,
             )
-            verify(exactly = 0) { contentResolver.openInputStream(any()) }
+            verify(exactly = 0) { HermesWsClient.request(WsMethods.FILE_ATTACH, any(), any()) }
+            verify(exactly = 0) { HermesWsClient.sendMessage(sessionId, any(), any(), any()) }
+        }
+
+    @Test
+    fun sendMessage_gatewayRefusalShowsTheGatewayLimit() =
+        runTest {
+            val (viewModel, _) = createViewModelWithSession()
+            val uriString = "content://large/huge"
+            stubOversizedStream(uriString)
+            fakeStager.result = { GatewayStageResult.TooLarge("File is too large") }
+
+            viewModel.addAttachment(uriString, "huge.iso", "application/octet-stream", 0)
+            viewModel.sendMessage("Inspect")
+            advanceUntilIdle()
+
+            assertEquals(
+                "Attachment too large: huge.iso (File is too large)",
+                viewModel.uiState.value.errorMessage,
+            )
+            assertEquals("Inspect", viewModel.uiState.value.composerTextToRestore)
+            // The composer gets the picked file back, not the private snapshot deleted on rollback.
+            assertEquals(
+                uriString,
+                viewModel.uiState.value.pendingAttachments
+                    .single()
+                    .uri,
+            )
+        }
+
+    @Test
+    fun sendMessage_gatewayWithoutUploadRoutesKeepsTheInlineLimit() =
+        runTest {
+            val (viewModel, _) = createViewModelWithSession()
+            val uriString = "content://large/legacy"
+            stubOversizedStream(uriString)
+            fakeStager.result = { GatewayStageResult.Unsupported }
+
+            viewModel.addAttachment(uriString, "legacy.bin", "application/octet-stream", 0)
+            viewModel.sendMessage("Inspect")
+            advanceUntilIdle()
+
+            assertEquals(
+                "Attachment too large: legacy.bin (maximum 10 MB)",
+                viewModel.uiState.value.errorMessage,
+            )
+        }
+
+    /** A content URI whose stream is one byte past the inline limit, fresh on every open. */
+    private fun stubOversizedStream(uriString: String) {
+        stubContentStream(uriString) { zeroStream(MAX_CHAT_ATTACHMENT_BYTES + 1) }
+    }
+
+    /**
+     * Routes [uriString] and the private send snapshots taken from it through one resolver, so
+     * the idle-send path (snapshot, then prepare) reads real bytes.
+     */
+    private fun stubContentStream(
+        uriString: String,
+        open: () -> java.io.InputStream,
+    ) {
+        val uri = mockk<Uri>()
+        val snapshotUri = mockk<Uri>()
+        val contentResolver = mockk<ContentResolver>()
+        lateinit var snapshot: java.io.File
+        mockkStatic(Uri::class)
+        every { Uri.parse(uriString) } returns uri
+        every { Uri.fromFile(any()) } answers {
+            snapshot = firstArg()
+            snapshotUri
+        }
+        every { snapshotUri.toString() } returns "file://snapshot$uriString"
+        every { Uri.parse("file://snapshot$uriString") } returns snapshotUri
+        every { app.contentResolver } returns contentResolver
+        every { contentResolver.openInputStream(uri) } answers { open() }
+        every { contentResolver.openInputStream(snapshotUri) } answers { snapshot.inputStream() }
+    }
+
+    private fun zeroStream(size: Long): java.io.InputStream =
+        object : java.io.InputStream() {
+            private var remaining = size
+
+            override fun read(): Int = if (remaining-- > 0) 0 else -1
+
+            override fun read(
+                buffer: ByteArray,
+                offset: Int,
+                length: Int,
+            ): Int {
+                if (remaining <= 0) return -1
+                val count = minOf(length.toLong(), remaining).toInt()
+                java.util.Arrays.fill(buffer, offset, offset + count, 0)
+                remaining -= count
+                return count
+            }
         }
 
     @Test
@@ -3590,29 +4589,7 @@ class ChatViewModelTest {
         runTest {
             val (viewModel, _) = createViewModelWithSession()
             val uriString = "content://unknown/large-file"
-            val mockUri = mockk<Uri>()
-            val contentResolver = mockk<ContentResolver>()
-            val oversizedStream =
-                object : java.io.InputStream() {
-                    private var remaining = MAX_CHAT_ATTACHMENT_BYTES + 1
-
-                    override fun read(): Int = if (remaining-- > 0) 0 else -1
-
-                    override fun read(
-                        buffer: ByteArray,
-                        offset: Int,
-                        length: Int,
-                    ): Int {
-                        if (remaining <= 0) return -1
-                        val count = minOf(length.toLong(), remaining).toInt()
-                        remaining -= count
-                        return count
-                    }
-                }
-            mockkStatic(Uri::class)
-            every { Uri.parse(uriString) } returns mockUri
-            every { app.contentResolver } returns contentResolver
-            every { contentResolver.openInputStream(mockUri) } returns oversizedStream
+            stubOversizedStream(uriString)
 
             viewModel.addAttachment(
                 uri = uriString,
@@ -6885,7 +7862,9 @@ class ChatViewModelTest {
             assertNull(state.resumeError)
             assertNull(state.pendingReasoningLevel)
             assertNull(state.reasoningWireLevel)
-            assertTrue(state.isLoading)
+            // A new chat is a draft: there is no network request, so nothing is loading.
+            assertFalse(state.isLoading)
+            assertTrue(state.isDraftSession)
         }
 
     @Test
@@ -7105,19 +8084,25 @@ class ChatViewModelTest {
         }
 
     @Test
-    fun testSendReadiness_abandonedCreateCannotAcceptDraft() =
+    fun testSendReadiness_abandonedCreateReopensDraft() =
         runTest {
             val viewModel = createViewModel()
             advanceUntilIdle()
             mockConnectionStatus.value = ConnectionStatus.CONNECTED
             mockEventsFlow.emit(WsEvent.GatewayReady(null))
             advanceUntilIdle()
+            // session.create is in flight (the draft's first action) when the socket drops.
+            viewModel.mintDraftSession()
+            advanceUntilIdle()
             mockConnectionStatus.value = ConnectionStatus.RECONNECTING
             runCurrent()
             mockConnectionStatus.value = ConnectionStatus.CONNECTED
             runCurrent()
-            assertFalse(viewModel.sendMessage("retain me"))
-            assertFalse(viewModel.uiState.value.isAgentTyping)
+            // The lost create reopens the draft, so a new message is accepted and creates a session.
+            assertTrue(viewModel.uiState.value.isDraftSession)
+            assertTrue(viewModel.sendMessage("retain me"))
+            advanceUntilIdle()
+            assertEquals(2, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
         }
 
     @Test
@@ -8461,10 +9446,12 @@ class ChatViewModelTest {
             mockConnectionStatus.value = ConnectionStatus.CONNECTED
             mockEventsFlow.emit(WsEvent.GatewayReady(null))
             advanceUntilIdle()
+            viewModel.mintDraftSession()
+            advanceUntilIdle()
 
             mockEventsFlow.emit(
                 WsEvent.RpcResult(
-                    "req-id-3",
+                    sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second,
                     mapOf(
                         "session_id" to "runtime-sid-999",
                         "stored_session_id" to "storage-uuid-111",
@@ -11190,7 +12177,7 @@ class ChatViewModelTest {
             mockkObject(GatewayFileClient)
             val file = java.io.File(cacheDir, "note.txt").apply { writeBytes("hello".toByteArray()) }
             coEvery {
-                GatewayFileClient.fetch(any(), any())
+                GatewayFileClient.fetchWorkspaceFile(any(), any())
             } returns GatewayFileResult.Success(GatewayFile("note.txt", "text/plain", file))
 
             val intentSlot = slot<Intent>()
@@ -11222,7 +12209,7 @@ class ChatViewModelTest {
             advanceUntilIdle()
 
             // fetch was invoked (proves we entered the IO launch)
-            coVerify { GatewayFileClient.fetch(any(), any()) }
+            coVerify { GatewayFileClient.fetchWorkspaceFile(any(), any()) }
             // ACTION_VIEW intent delivered, with the right type + grant flag.
             verify { app.startActivity(any()) }
             verify { intentSlot.captured.setDataAndType(any(), eq("text/plain")) }
@@ -11248,7 +12235,7 @@ class ChatViewModelTest {
                 java.io
                     .File(System.getProperty("java.io.tmpdir"), "note_${System.nanoTime()}.txt")
                     .apply { writeText("downloaded") }
-            coEvery { GatewayFileClient.fetch("/tmp/note.txt", any()) } returns
+            coEvery { GatewayFileClient.fetchWorkspaceFile("/tmp/note.txt", any()) } returns
                 GatewayFileResult.Success(GatewayFile("note.txt", "text/plain", file))
             // copyChunked is mocked with the object — restore real copy so the
             // saved document actually receives the bytes.
@@ -11296,7 +12283,7 @@ class ChatViewModelTest {
             val destination = mockk<android.net.Uri>()
             every { app.contentResolver } returns resolver
             coEvery {
-                GatewayFileClient.fetch("/tmp/missing.pdf", any())
+                GatewayFileClient.fetchWorkspaceFile("/tmp/missing.pdf", any())
             } returns GatewayFileResult.NotFound
 
             val (viewModel, _) = createViewModelWithSession()
@@ -11335,7 +12322,7 @@ class ChatViewModelTest {
             val destination = mockk<android.net.Uri>()
             every { app.contentResolver } returns resolver
             every { resolver.openOutputStream(destination, "wt") } throws IllegalStateException("write failed")
-            coEvery { GatewayFileClient.fetch("/tmp/report.pdf", any()) } returns
+            coEvery { GatewayFileClient.fetchWorkspaceFile("/tmp/report.pdf", any()) } returns
                 GatewayFileResult.Success(
                     GatewayFile(
                         "report.pdf",
@@ -11382,7 +12369,8 @@ class ChatViewModelTest {
             every { app.getApplicationContext() } returns app
             val firstResult = CompletableDeferred<GatewayFileResult>()
             val fetchedPaths = mutableListOf<String>()
-            coEvery { GatewayFileClient.fetch(capture(fetchedPaths), any()) } coAnswers { firstResult.await() }
+            coEvery { GatewayFileClient.fetchWorkspaceFile(capture(fetchedPaths), any()) } coAnswers
+                { firstResult.await() }
             val resolver = mockk<android.content.ContentResolver>(relaxed = true)
             every { app.contentResolver } returns resolver
             val viewModel = createViewModel()
@@ -11424,7 +12412,7 @@ class ChatViewModelTest {
             every { app.applicationContext } returns app
             every { app.getApplicationContext() } returns app
             coEvery {
-                GatewayFileClient.fetch(any(), any())
+                GatewayFileClient.fetchWorkspaceFile(any(), any())
             } returns GatewayFileResult.NotFound
 
             val vm = createViewModel()
@@ -11462,7 +12450,8 @@ class ChatViewModelTest {
             every { app.getApplicationContext() } returns app
             val firstResult = CompletableDeferred<GatewayFileResult>()
             val fetchedPaths = mutableListOf<String>()
-            coEvery { GatewayFileClient.fetch(capture(fetchedPaths), any()) } coAnswers { firstResult.await() }
+            coEvery { GatewayFileClient.fetchWorkspaceFile(capture(fetchedPaths), any()) } coAnswers
+                { firstResult.await() }
 
             val vm = createViewModel()
             val attachment =
@@ -11536,6 +12525,410 @@ class ChatViewModelTest {
             )
         }
 
+    // ── New-chat draft: session.create only with the first action (as on Desktop) ──
+
+    @Test
+    fun `gateway ready opens a draft without creating a session`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            assertTrue(sentRequestMethods.none { it.first == WsMethods.SESSION_CREATE })
+            assertTrue(vm.uiState.value.isDraftSession)
+            assertNull(vm.uiState.value.currentSessionId)
+
+            // A reconnect (app backgrounded / profile switch) creates nothing either.
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+            assertTrue(sentRequestMethods.none { it.first == WsMethods.SESSION_CREATE })
+            assertTrue(vm.uiState.value.isDraftSession)
+        }
+
+    @Test
+    fun `new chat button in a draft sends nothing`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            vm.createNewSession()
+            vm.createNewSession()
+            advanceUntilIdle()
+
+            assertTrue(sentRequestMethods.none { it.first == WsMethods.SESSION_CREATE })
+            assertTrue(vm.uiState.value.isDraftSession)
+        }
+
+    @Test
+    fun `first message from a draft creates the session and then dispatches the prompt`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            val sentPrompts = mutableListOf<String>()
+            every { HermesWsClient.sendMessage(any(), capture(sentPrompts), any(), any()) } returns "req-send-d"
+
+            assertTrue(vm.sendMessage("hello from draft"))
+            advanceUntilIdle()
+
+            // The session is created now; the prompt waits for its result.
+            assertEquals(1, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+            assertFalse(vm.uiState.value.isDraftSession)
+            assertTrue(sentPrompts.isEmpty())
+
+            val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(createId, mapOf("session_id" to "rt-d", "stored_session_id" to "stored-d")),
+            )
+            advanceUntilIdle()
+
+            assertEquals(listOf("hello from draft"), sentPrompts)
+            assertEquals("stored-d", vm.uiState.value.currentSessionId)
+        }
+
+    @Test
+    fun `model pick in a draft is staged and sent with session create`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            val createParams = mutableListOf<Map<String, Any>>()
+            every { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) } answers {
+                reqCount++
+                val id = "req-id-$reqCount"
+                sentRequestMethods += WsMethods.SESSION_CREATE to id
+                createParams += arg<Map<String, Any>>(1)
+                arg<((String) -> Unit)?>(2)?.invoke(id)
+                id
+            }
+
+            // A model pick in a draft: no session is created; it is only staged and shown.
+            vm.openModelPicker()
+            vm.sendSlashModel("deepseek", "deepseek-flash")
+            advanceUntilIdle()
+            assertTrue(createParams.isEmpty())
+            assertTrue(vm.uiState.value.isDraftSession)
+            assertEquals("deepseek/deepseek-flash", vm.uiState.value.currentSessionModel)
+            assertTrue(sentRequestMethods.none { it.first == WsMethods.CONFIG_SET })
+
+            // The first message creates the session with the picked model.
+            vm.sendMessage("hi")
+            advanceUntilIdle()
+            val params = createParams.single()
+            assertEquals(JsonPrimitive("deepseek-flash"), params["model"])
+            assertEquals(JsonPrimitive("deepseek"), params["provider"])
+        }
+
+    @Test
+    fun `reasoning pick in a draft is staged and sent with session create`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            val createParams = mutableListOf<Map<String, Any>>()
+            every { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) } answers {
+                reqCount++
+                val id = "req-id-$reqCount"
+                sentRequestMethods += WsMethods.SESSION_CREATE to id
+                createParams += arg<Map<String, Any>>(1)
+                arg<((String) -> Unit)?>(2)?.invoke(id)
+                id
+            }
+
+            // Reasoning in a draft: no session and no config.set; the pick is only shown.
+            vm.setReasoningLevel("high")
+            advanceUntilIdle()
+            assertTrue(createParams.isEmpty())
+            assertTrue(sentRequestMethods.none { it.first == WsMethods.CONFIG_SET })
+            assertTrue(vm.uiState.value.isDraftSession)
+            assertEquals("high", vm.uiState.value.reasoningLevel)
+
+            // The first message creates the session with the picked level.
+            vm.sendMessage("hi")
+            advanceUntilIdle()
+            assertEquals(JsonPrimitive("high"), createParams.single()["reasoning_effort"])
+        }
+
+    @Test
+    fun `model reset in a draft forgets the staged pick and sends nothing`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            val createParams = mutableListOf<Map<String, Any>>()
+            every { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) } answers {
+                reqCount++
+                val id = "req-id-$reqCount"
+                sentRequestMethods += WsMethods.SESSION_CREATE to id
+                createParams += arg<Map<String, Any>>(1)
+                arg<((String) -> Unit)?>(2)?.invoke(id)
+                id
+            }
+
+            vm.sendSlashModel("deepseek", "deepseek-flash")
+            advanceUntilIdle()
+            assertEquals("deepseek/deepseek-flash", vm.uiState.value.currentSessionModel)
+
+            vm.resetSessionModel()
+            advanceUntilIdle()
+
+            // No session is created and the label from before the pick is back.
+            assertTrue(createParams.isEmpty())
+            assertTrue(vm.uiState.value.isDraftSession)
+            assertNull(vm.uiState.value.currentSessionModel)
+
+            // The first message then creates the session without the forgotten pick.
+            vm.sendMessage("hi")
+            advanceUntilIdle()
+            assertNull(createParams.single()["model"])
+        }
+
+    @Test
+    fun `failed session create from a draft reopens the draft with its settings`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            val createParams = mutableListOf<Map<String, Any>>()
+            every { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) } answers {
+                reqCount++
+                val id = "req-id-$reqCount"
+                sentRequestMethods += WsMethods.SESSION_CREATE to id
+                createParams += arg<Map<String, Any>>(1)
+                arg<((String) -> Unit)?>(2)?.invoke(id)
+                id
+            }
+
+            vm.sendSlashModel("deepseek", "deepseek-flash")
+            vm.setReasoningLevel("high")
+            vm.sendMessage("first prompt")
+            advanceUntilIdle()
+            assertFalse(vm.uiState.value.isDraftSession)
+
+            val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
+            mockEventsFlow.emit(WsEvent.RpcError(createId, JsonRpcError(4000, "Cannot create session")))
+            advanceUntilIdle()
+
+            // The draft is open again, the prompt is back in the composer, nothing is blocking it.
+            val state = vm.uiState.value
+            assertTrue(state.isDraftSession)
+            assertNull(state.resumeError)
+            assertEquals("first prompt", state.composerTextToRestore)
+            assertTrue(state.messages.none { it.content == "first prompt" })
+            assertEquals("deepseek/deepseek-flash", state.currentSessionModel)
+
+            // Sending again creates the session with the same staged settings.
+            // The text differs, because the same text within 500 ms is dropped as a double tap.
+            assertTrue(vm.sendMessage("second try"))
+            advanceUntilIdle()
+            assertEquals(2, createParams.size)
+            assertEquals(JsonPrimitive("deepseek-flash"), createParams.last()["model"])
+            assertEquals(JsonPrimitive("high"), createParams.last()["reasoning_effort"])
+        }
+
+    @Test
+    fun `socket drop before the session create reply reopens the draft`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            vm.setReasoningLevel("high")
+            vm.sendMessage("first prompt")
+            advanceUntilIdle()
+            assertFalse(vm.uiState.value.isDraftSession)
+
+            mockConnectionStatus.value = ConnectionStatus.RECONNECTING
+            runCurrent()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            val state = vm.uiState.value
+            assertTrue(state.isDraftSession)
+            assertEquals("first prompt", state.composerTextToRestore)
+            assertEquals("high", state.reasoningLevel)
+            assertEquals(1, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+        }
+
+    @Test
+    fun `slash command from a draft runs after the session is created`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            vm.sendMessage("/help")
+            advanceUntilIdle()
+            assertEquals(1, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+            assertTrue(
+                vm.uiState.value.messages
+                    .none { it.content == "/help" },
+            )
+
+            val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
+            mockEventsFlow.emit(WsEvent.RpcResult(createId, mapOf("session_id" to "rt-h")))
+            advanceUntilIdle()
+
+            // The command ran in the new session (its row appeared after creation).
+            assertTrue(
+                vm.uiState.value.messages
+                    .any { it.content == "/help" },
+            )
+        }
+
+    /**
+     * Regression: a canonical session.create (session authority, `authority_epoch` present)
+     * persists the session immediately. Returning from the background (new socket -> gateway.ready)
+     * must resume that empty session instead of creating another one, or History fills up.
+     */
+    @Test
+    fun `reconnect resumes an authority-created session instead of creating another`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+            vm.mintDraftSession()
+            advanceUntilIdle()
+
+            val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(
+                    createId,
+                    mapOf("session_id" to "rt-1", "stored_session_id" to "stored-1", "authority_epoch" to 1.0),
+                ),
+            )
+            advanceUntilIdle()
+            assertEquals("stored-1", vm.uiState.value.currentSessionId)
+            val createsBefore = sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE }
+
+            // The app was backgrounded and reopened: the socket reconnected.
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            assertEquals(createsBefore, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+            assertTrue(sentRequestMethods.any { it.first == WsMethods.SESSION_RESUME })
+        }
+
+    @Test
+    fun `reconnect turns a legacy unpersisted session back into a draft`() =
+        runTest {
+            // A legacy gateway (no `authority_epoch`) persists the row only on the first prompt and drops
+            // an unprompted session with its socket (#969): after a reconnect, a new draft.
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+            vm.mintDraftSession()
+            advanceUntilIdle()
+
+            val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(createId, mapOf("session_id" to "rt-2", "stored_session_id" to "stored-2")),
+            )
+            advanceUntilIdle()
+            assertEquals("stored-2", vm.uiState.value.currentSessionId)
+            val createsBefore = sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE }
+
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+
+            // The session is neither resumed nor recreated right away: a draft opens.
+            assertEquals(createsBefore, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+            assertTrue(sentRequestMethods.none { it.first == WsMethods.SESSION_RESUME })
+            assertTrue(vm.uiState.value.isDraftSession)
+        }
+
+    @Test
+    fun `deleting another session in history leaves the open chat alone`() =
+        runTest {
+            val (vm, sessionId) = createViewModelWithSession()
+            val creates = sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE }
+
+            DeletedSessionEvents.emit(setOf("other-session"))
+            advanceUntilIdle()
+
+            assertEquals(sessionId, vm.uiState.value.currentSessionId)
+            assertFalse(vm.uiState.value.isDraftSession)
+            assertEquals(creates, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+            verify { HermesWsClient.forgetDeletedSessions(setOf("other-session")) }
+        }
+
+    @Test
+    fun `deleting the open session in history moves the chat to a new draft`() =
+        runTest {
+            val (vm, sessionId) = createViewModelWithSession()
+            mockEventsFlow.emit(WsEvent.MessageComplete("earlier reply", sessionId))
+            advanceUntilIdle()
+            val creates = sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE }
+
+            DeletedSessionEvents.emit(setOf(sessionId))
+            advanceUntilIdle()
+
+            assertTrue(vm.uiState.value.isDraftSession)
+            assertNull(vm.uiState.value.currentSessionId)
+            assertTrue(
+                vm.uiState.value.messages
+                    .none { it.role == MessageRole.USER || it.role == MessageRole.ASSISTANT },
+            )
+            assertEquals(creates, sentRequestMethods.count { it.first == WsMethods.SESSION_CREATE })
+            verify { HermesWsClient.forgetDeletedSessions(setOf(sessionId)) }
+        }
+
+    @Test
+    fun `deleting the open session also forgets its runtime id when it differs from the stored id`() =
+        runTest {
+            val vm = createViewModel()
+            advanceUntilIdle()
+            mockConnectionStatus.value = ConnectionStatus.CONNECTED
+            mockEventsFlow.emit(WsEvent.GatewayReady(null))
+            advanceUntilIdle()
+            vm.mintDraftSession()
+            advanceUntilIdle()
+            val createId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
+            mockEventsFlow.emit(
+                WsEvent.RpcResult(
+                    createId,
+                    mapOf("session_id" to "runtime-1", "stored_session_id" to "stored-1"),
+                ),
+            )
+            advanceUntilIdle()
+            assertEquals("stored-1", vm.uiState.value.currentSessionId)
+
+            DeletedSessionEvents.emit(setOf("stored-1"))
+            advanceUntilIdle()
+
+            assertTrue(vm.uiState.value.isDraftSession)
+            verify { HermesWsClient.forgetDeletedSessions(setOf("stored-1", "runtime-1")) }
+        }
+
     @Test
     fun `reconnect with unpersisted session re-creates session on new socket and dispatches queued prompt`() =
         runTest {
@@ -11547,15 +12940,17 @@ class ChatViewModelTest {
             mockEventsFlow.emit(WsEvent.GatewayReady(null))
             advanceUntilIdle()
 
-            // On reconnect, an unpersisted session triggers createNewSession to mint a valid session on the new socket
-            verify(atLeast = 2) { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) }
+            // On reconnect an unprompted (legacy) session becomes a draft; the message itself
+            // creates the new session on the new socket.
+            assertTrue(vm.uiState.value.isDraftSession)
 
             val sentPrompts = mutableListOf<String>()
             every { HermesWsClient.sendMessage(any(), capture(sentPrompts), any(), any()) } returns "req-send-2"
 
-            val createReqId = "req-id-$reqCount"
             vm.sendMessage("Prompt typed during reconnect")
             advanceUntilIdle()
+            verify(atLeast = 2) { HermesWsClient.send(WsMethods.SESSION_CREATE, any(), any()) }
+            val createReqId = sentRequestMethods.last { it.first == WsMethods.SESSION_CREATE }.second
 
             // Optimistic message in UI
             assertTrue(
@@ -12020,7 +13415,7 @@ class ChatViewModelTest {
         }
 
     @Test
-    fun testHandleGatewayReady_withRestoreLastSessionDisabled_createsNewSession() =
+    fun testHandleGatewayReady_withRestoreLastSessionDisabled_opensNewDraft() =
         runTest {
             every { AuthManager.isRestoreLastSession() } returns false
             every { AuthManager.getLastOpenedSessionId() } returns "session-stored-999"
@@ -12032,7 +13427,9 @@ class ChatViewModelTest {
             mockEventsFlow.emit(WsEvent.GatewayReady(null))
             advanceUntilIdle()
 
-            io.mockk.verify {
+            // A new chat is a draft without session.create.
+            assertTrue(viewModel.uiState.value.isDraftSession)
+            io.mockk.verify(exactly = 0) {
                 HermesWsClient.send(
                     WsMethods.SESSION_CREATE,
                     any(),
@@ -13310,6 +14707,17 @@ class ChatViewModelTest {
                     .filter { it.content == "hello" }
             assertEquals(1, hello.size)
             assertEquals(20L, hello.single().serverRowId)
+            // #1831: the assistant reply was re-issued too (11 -> 21) and must not render twice.
+            val reply =
+                vm.uiState.value.messages
+                    .filter { it.content == "reply" }
+            assertEquals(1, reply.size)
+            assertEquals(21L, reply.single().serverRowId)
+            assertEquals(
+                listOf("first", "ok", "hello", "reply"),
+                vm.uiState.value.messages
+                    .map { it.content },
+            )
         }
 
     @Test
@@ -14022,4 +15430,22 @@ class ChatViewModelTest {
                     .any { it.content == "Stale scopeA content" },
             )
         }
+}
+
+private class FakeAttachmentStager : ChatAttachmentStager {
+    var result: (Attachment) -> GatewayStageResult = { GatewayStageResult.TooLarge("File is too large") }
+    val staged = mutableListOf<String>()
+    val discarded = mutableListOf<String>()
+
+    override suspend fun stage(
+        attachment: Attachment,
+        open: () -> java.io.InputStream?,
+    ): GatewayStageResult {
+        staged += attachment.name
+        return result(attachment)
+    }
+
+    override suspend fun discard(path: String) {
+        discarded += path
+    }
 }

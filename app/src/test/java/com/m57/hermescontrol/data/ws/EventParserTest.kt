@@ -153,6 +153,28 @@ class EventParserTest {
     }
 
     @Test
+    fun testParseGroupsChanged_readsRoomIdsAndBroadcastId() {
+        fun parse(payload: Map<String, Any?>?) =
+            EventParser.parse(
+                createJsonRpcResponse(
+                    jsonrpc = "2.0",
+                    id = null,
+                    result = null,
+                    error = null,
+                    method = "event",
+                    params = mapOf("type" to "groups.changed", "payload" to payload),
+                ),
+            )
+
+        assertEquals(
+            WsEvent.GroupsChanged(listOf("r1", "r2"), "b-1"),
+            parse(mapOf("room_ids" to listOf("r1", "r2"), "broadcast_id" to "b-1")),
+        )
+        assertEquals(WsEvent.GroupsChanged(null, null), parse(mapOf("broadcast_id" to "")))
+        assertEquals(WsEvent.GroupsChanged(null, null), parse(null))
+    }
+
+    @Test
     fun testParseChangeEvents_returnsChangeEvent() {
         // Issue #784: gateway broadcasts change events (pet.changed excluded —
         // mobile has no pet feature). All four must map to ChangeEvent with the
@@ -320,6 +342,39 @@ class EventParserTest {
     }
 
     @Test
+    fun clarify1779_parsesCanonicalOwnerPromptAndSettled() {
+        val request =
+            EventParser.parseParams(
+                mapOf(
+                    "type" to "clarify.request",
+                    "session_id" to "s1",
+                    "payload" to
+                        mapOf(
+                            "kind" to "clarify",
+                            "prompt_id" to "prompt-9",
+                            "execution_generation" to 5,
+                            "question" to "Fix now?",
+                            "choices" to listOf("Yes", "No"),
+                            "multi_select" to false,
+                        ),
+                ),
+            ) as WsEvent.ClarifyRequest
+        assertEquals("prompt-9", request.clarifyId)
+        assertEquals(5, request.executionGeneration)
+        assertEquals("Fix now?", request.text)
+
+        val settled =
+            EventParser.parseParams(
+                mapOf(
+                    "type" to "clarify.settled",
+                    "session_id" to "s1",
+                    "payload" to mapOf("prompt_id" to "prompt-9", "execution_generation" to 5),
+                ),
+            )
+        assertEquals(WsEvent.ClarifyExpire("prompt-9", "s1", settled = true), settled)
+    }
+
+    @Test
     fun testParseClarifyRequest_withQuestionFields_parsesSuccessfully() {
         val response =
             createJsonRpcResponse(
@@ -455,6 +510,24 @@ class EventParserTest {
     }
 
     // ── Approval requests (full support) ───────────────────────────────
+
+    @Test
+    fun testParseApprovalRequest_canonicalPromptIdIsTheRequestId() {
+        val response =
+            createJsonRpcResponse(
+                jsonrpc = "2.0",
+                id = null,
+                result = null,
+                error = null,
+                method = "event",
+                params =
+                    mapOf(
+                        "type" to "approval.request",
+                        "payload" to mapOf("prompt_id" to "p-1", "execution_generation" to 3, "command" to "ls"),
+                    ),
+            )
+        assertEquals("p-1", (EventParser.parse(response) as WsEvent.ApprovalRequest).requestId)
+    }
 
     @Test
     fun testParseApprovalRequest_withChoicesAndRequestId() {
@@ -811,7 +884,29 @@ class EventParserTest {
                     "payload" to mapOf("text" to "x", "already_streamed" to true, "turn_id" to "t1", "segment" to 0),
                 ),
             )
-        assertEquals(WsEvent.MessageInterim("s", SegmentStamp("t1", 0)), interim)
+        assertEquals(
+            WsEvent.MessageInterim("s", SegmentStamp("t1", 0), text = "x", alreadyStreamed = true),
+            interim,
+        )
+
+        val unstreamedInterim =
+            EventParser.parseParams(
+                mapOf(
+                    "type" to "message.interim",
+                    "session_id" to "s",
+                    "payload" to
+                        mapOf(
+                            "text" to "Running step 2",
+                            "already_streamed" to false,
+                            "turn_id" to "t1",
+                            "segment" to 1,
+                        ),
+                ),
+            )
+        assertEquals(
+            WsEvent.MessageInterim("s", SegmentStamp("t1", 1), text = "Running step 2", alreadyStreamed = false),
+            unstreamedInterim,
+        )
     }
 
     @Test
@@ -841,7 +936,7 @@ class EventParserTest {
             )
         }
         assertEquals(
-            WsEvent.MessageInterim("s", null),
+            WsEvent.MessageInterim("s", null, text = "x", alreadyStreamed = false),
             EventParser.parseParams(
                 mapOf(
                     "type" to "message.interim",

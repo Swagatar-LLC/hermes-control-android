@@ -1,6 +1,8 @@
 package com.m57.hermescontrol.notification
 
+import com.m57.hermescontrol.data.ws.ApprovalKind
 import com.m57.hermescontrol.data.ws.WsEvent
+import com.m57.hermescontrol.data.ws.parseApprovalKindFields
 
 /** What a background request notification asks the user to do. */
 internal enum class RequestNoticeKind {
@@ -30,6 +32,8 @@ internal data class RequestNotice(
     val preview: String?,
     val canApproveOnce: Boolean,
     val canDeny: Boolean,
+    /** Folder/site requests get their own title and an Allow action. */
+    val approvalKind: ApprovalKind = ApprovalKind.COMMAND,
 ) {
     /** Stable identity: one notification and one dedupe slot per request. */
     val key: String
@@ -58,6 +62,8 @@ internal fun requestNoticeFor(
     val sessionId = params["session_id"] as? String
     return when (request.method) {
         "approval" -> {
+            // Malformed folder/site requests get no notification (the chat answers them with an error).
+            val kindFields = parseApprovalKindFields(params) ?: return null
             val (once, deny) = approvalChoices((params["choices"] as? List<*>)?.filterIsInstance<String>())
             RequestNotice(
                 kind = RequestNoticeKind.APPROVAL,
@@ -66,10 +72,13 @@ internal fun requestNoticeFor(
                 sessionId = sessionId,
                 scopeId = scopeId,
                 preview =
-                    (params["description"] as? String)?.takeIf { it.isNotBlank() }
+                    kindFields.path
+                        ?: kindFields.host
+                        ?: (params["description"] as? String)?.takeIf { it.isNotBlank() }
                         ?: (params["command"] as? String)?.takeIf { it.isNotBlank() },
                 canApproveOnce = once,
                 canDeny = deny,
+                approvalKind = kindFields.kind,
             )
         }
 
@@ -110,7 +119,9 @@ internal fun requestNoticeFor(
 internal fun requestNoticeFor(
     event: WsEvent.ApprovalRequest,
     scopeId: String,
-): RequestNotice {
+): RequestNotice? {
+    if (event.kind == ApprovalKind.ACCESS && event.path == null) return null
+    if (event.kind == ApprovalKind.NETWORK && event.host == null) return null
     val (once, deny) = approvalChoices(event.choices)
     return RequestNotice(
         kind = RequestNoticeKind.APPROVAL,
@@ -119,10 +130,13 @@ internal fun requestNoticeFor(
         sessionId = event.sessionId,
         scopeId = scopeId,
         preview =
-            event.description?.takeIf { it.isNotBlank() }
+            event.path
+                ?: event.host
+                ?: event.description?.takeIf { it.isNotBlank() }
                 ?: event.command?.takeIf { it.isNotBlank() },
         canApproveOnce = once,
         canDeny = deny,
+        approvalKind = event.kind,
     )
 }
 
@@ -141,7 +155,7 @@ internal class PendingRequestNotices(
 
     private val open = LinkedHashMap<String, Entry>()
     private val closed = LinkedHashSet<String>()
-    private val closedServerIds = LinkedHashSet<String>()
+    private val closedServerIds = LinkedHashSet<Pair<String?, String>>()
 
     /** Returns true when the notice is new and should alert. */
     @Synchronized
@@ -156,13 +170,26 @@ internal class PendingRequestNotices(
             existing.generation = connectionGeneration
             return false
         }
-        if (key in closed || notice.serverRequestId in closedServerIds) return false
+        if (key in closed || notice.serverRequestId?.let { id ->
+                (notice.scopeId to id) in closedServerIds || (null to id) in closedServerIds
+            } == true
+        ) {
+            return false
+        }
         open[key] = Entry(notice, connectionGeneration)
         return true
     }
 
     @Synchronized
     fun find(key: String): Pair<RequestNotice, Int>? = open[key]?.let { it.notice to it.generation }
+
+    /** Order the actual post against close/withdraw, so a cancelled card cannot be recreated. */
+    @Synchronized
+    fun postIfOpen(
+        key: String,
+        generation: Int,
+        post: () -> Boolean,
+    ): Boolean = open[key]?.generation == generation && post()
 
     /** Mark a request finished (answered or cancelled). Returns its notice if it was open. */
     @Synchronized
@@ -175,12 +202,20 @@ internal class PendingRequestNotices(
 
     /** Close the open modern request with this JSON-RPC id (cancel frame). */
     @Synchronized
-    fun closeServerRequest(serverRequestId: String): RequestNotice? {
+    fun closeServerRequest(
+        serverRequestId: String,
+        scopeId: String? = null,
+    ): RequestNotice? {
         // Remember the id even when no notice exists yet, so a cancel that beats
         // the delayed alert still suppresses it.
-        closedServerIds.add(serverRequestId)
+        closedServerIds.add(scopeId to serverRequestId)
         while (closedServerIds.size > maxClosed) closedServerIds.remove(closedServerIds.first())
-        val key = open.entries.firstOrNull { it.value.notice.serverRequestId == serverRequestId }?.key
+        val key =
+            open.entries
+                .firstOrNull {
+                    val notice = it.value.notice
+                    notice.serverRequestId == serverRequestId && (scopeId == null || scopeId == notice.scopeId)
+                }?.key
         return key?.let { close(it) }
     }
 

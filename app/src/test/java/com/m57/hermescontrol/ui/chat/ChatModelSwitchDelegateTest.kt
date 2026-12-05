@@ -8,6 +8,7 @@ import com.m57.hermescontrol.data.model.ModelProvider
 import com.m57.hermescontrol.data.model.PinnedModel
 import com.m57.hermescontrol.data.remote.NetworkError
 import com.m57.hermescontrol.data.remote.NetworkResult
+import com.m57.hermescontrol.data.ws.contract.ConfigGetParams
 import com.m57.hermescontrol.data.ws.contract.ConfigSetParams
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -37,7 +38,6 @@ class ChatModelSwitchDelegateTest {
         MutableStateFlow(ChatUiState(currentSessionId = "sess-1", currentSessionModel = "anthropic/claude-3"))
     private var runtimeId: String? = "runtime-1"
     private val sentParams = mutableListOf<ConfigSetParams>()
-    private val slashCommands = mutableListOf<String>()
     private val assistantMessages = mutableListOf<String>()
     private var contextRefetched = 0
     private var modelSwitchInitiated = 0
@@ -81,7 +81,6 @@ class ChatModelSwitchDelegateTest {
             },
             trackRequest = { _, _ -> },
             addAssistantMessage = { assistantMessages.add(it) },
-            handleSlashCommand = { slashCommands.add(it) },
             fetchContextUsage = { contextRefetched++ },
             onModelSwitchInitiated = { modelSwitchInitiated++ },
             dataScopeFlow = dataScope,
@@ -276,13 +275,16 @@ class ChatModelSwitchDelegateTest {
         }
 
     @Test
-    fun sendSlashModel_optimisticallyUpdatesModelAndDispatchesSlash() {
-        delegate.sendSlashModel("openai", "gpt-4o")
-        assertEquals("openai/gpt-4o", uiState.value.currentSessionModel)
-        assertFalse(uiState.value.showModelPicker)
-        assertEquals(listOf("/model gpt-4o --provider openai --session"), slashCommands)
-        assertEquals(1, modelSwitchInitiated)
-    }
+    fun sendSlashModel_optimisticallyUpdatesModelAndSwitchesWithoutTranscriptCommand() =
+        testScope.runTest {
+            delegate.sendSlashModel("openai", "gpt-4o")
+            advanceUntilIdle()
+            assertEquals("openai/gpt-4o", uiState.value.currentSessionModel)
+            assertFalse(uiState.value.showModelPicker)
+            assertEquals("gpt-4o --provider openai --session", sentParams.single().value)
+            assertEquals("model", sentParams.single().key)
+            assertEquals(1, modelSwitchInitiated)
+        }
 
     @Test
     fun sendSlashModel_withSameModel_doesNotInitiateSwitchOrBlankTokens() {
@@ -297,7 +299,6 @@ class ChatModelSwitchDelegateTest {
         assertEquals("openai/gpt-4o", uiState.value.currentSessionModel)
         assertEquals(128_000L, uiState.value.fullContextTokens)
         assertEquals(initialInitiated, modelSwitchInitiated)
-        assertEquals(emptyList<String>(), slashCommands)
         assertFalse(uiState.value.showModelPicker)
     }
 
@@ -331,10 +332,8 @@ class ChatModelSwitchDelegateTest {
     @Test
     fun dismissModelSwitchConfirm_revertsToPreviousModel() =
         testScope.runTest {
+            // sendSlashModel calls handleModelSwitch itself (req-1).
             delegate.sendSlashModel("opencode-free", "muse-spark-1.3-contributor-free")
-            advanceUntilIdle()
-            // In real ChatViewModel, handleSlashCommand routes to handleModelSwitch:
-            delegate.handleModelSwitch("/model muse-spark-1.3-contributor-free --provider opencode-free --session")
             advanceUntilIdle()
             delegate.handleConfigSetResult(
                 id = "req-1",
@@ -349,9 +348,8 @@ class ChatModelSwitchDelegateTest {
     @Test
     fun handleConfigSetError_rollsBackToPreviousModel_onlyWhenMatchingCurrentSequence() =
         testScope.runTest {
+            // sendSlashModel calls handleModelSwitch itself (req-1).
             delegate.sendSlashModel("openai", "gpt-4o")
-            advanceUntilIdle()
-            delegate.handleModelSwitch("/model gpt-4o --provider openai --session")
             advanceUntilIdle()
             assertEquals("openai/gpt-4o", uiState.value.currentSessionModel)
 
@@ -370,6 +368,8 @@ class ChatModelSwitchDelegateTest {
             // Switch to model with fast capability
             delegate.sendSlashModel("openai", "gpt-4o")
             advanceUntilIdle()
+            // The model pick sends its own config.set (req-1): settle it so its id does not collide with fast.
+            delegate.handleConfigSetResult("req-1", mapOf("key" to "model", "value" to "gpt-4o"))
             sentParams.clear()
 
             assertTrue(uiState.value.currentModelCapabilities?.fast == true)
@@ -408,6 +408,8 @@ class ChatModelSwitchDelegateTest {
             advanceUntilIdle()
             delegate.sendSlashModel("openai", "gpt-4o")
             advanceUntilIdle()
+            // The model pick sends its own config.set (req-1): settle it so its id does not collide with fast.
+            delegate.handleConfigSetResult("req-1", mapOf("key" to "model", "value" to "gpt-4o"))
             sentParams.clear()
             assertTrue(uiState.value.currentModelCapabilities?.fast == true)
 
@@ -484,7 +486,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = { params ->
@@ -544,7 +545,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = { throw RuntimeException("4002 unknown reasoning value") },
@@ -573,7 +573,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = { params ->
@@ -603,7 +602,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = { gate.await() },
@@ -633,16 +631,12 @@ class ChatModelSwitchDelegateTest {
     @Test
     fun rapidPicks_preservesOriginalConfirmedModelForRollback() =
         testScope.runTest {
-            // Pick model A
+            // Pick model A (sendSlashModel calls handleModelSwitch itself: req-1)
             delegate.sendSlashModel("openai", "gpt-4o")
             advanceUntilIdle()
-            delegate.handleModelSwitch("/model gpt-4o --provider openai --session")
-            advanceUntilIdle()
 
-            // Pick model B before A confirms
+            // Pick model B before A confirms (req-2)
             delegate.sendSlashModel("anthropic", "claude-3-5-sonnet")
-            advanceUntilIdle()
-            delegate.handleModelSwitch("/model claude-3-5-sonnet --provider anthropic --session")
             advanceUntilIdle()
 
             // Dismiss confirmation on B — should revert to original model before both switches
@@ -761,7 +755,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = { params ->
@@ -819,7 +812,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = { params ->
@@ -879,7 +871,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = {
@@ -934,7 +925,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = { gate.await() },
@@ -978,7 +968,6 @@ class ChatModelSwitchDelegateTest {
                     wsSend = { _, _ -> },
                     trackRequest = { _, _ -> },
                     addAssistantMessage = {},
-                    handleSlashCommand = {},
                     fetchContextUsage = {},
                     dataScopeFlow = dataScope,
                     wsRequest = { JsonNull },
@@ -1278,6 +1267,326 @@ class ChatModelSwitchDelegateTest {
             advanceUntilIdle()
             assertEquals(1, sentParams.size)
             assertEquals(snapshot, uiState.value)
+        }
+
+    // ── Daybreak (issue #420) ──
+
+    private fun daybreakCatalogResponse() =
+        ModelOptionsResponse(
+            providers =
+                listOf(
+                    ModelProvider(
+                        slug = "openai-codex",
+                        name = "Codex",
+                        models = listOf("gpt-daybreak"),
+                        capabilities =
+                            mapOf(
+                                "gpt-daybreak" to ModelCapabilities(fast = true, reasoning = true, daybreak = true),
+                            ),
+                    ),
+                ),
+        )
+
+    private fun daybreakDelegate(
+        setRequest: suspend (ConfigSetParams) -> JsonElement,
+        getRequest: suspend (ConfigGetParams) -> JsonElement,
+    ) = ChatModelSwitchDelegate(
+        scope = testScope,
+        ioDispatcher = testDispatcher,
+        uiState = uiState,
+        runtimeSessionId = { runtimeId },
+        wsSend = { _, _ -> },
+        trackRequest = { _, _ -> },
+        addAssistantMessage = {},
+        fetchContextUsage = {},
+        dataScopeFlow = dataScope,
+        getModelOptionsCall = { NetworkResult.Success(daybreakCatalogResponse()) },
+        getPinnedModels = { emptyList() },
+        savePinnedModels = {},
+        wsRequest = setRequest,
+        wsGetRequest = getRequest,
+    )
+
+    private fun daybreakAck(value: Boolean) =
+        kotlinx.serialization.json.buildJsonObject {
+            put("key", kotlinx.serialization.json.JsonPrimitive("daybreak"))
+            put("value", kotlinx.serialization.json.JsonPrimitive(value))
+        }
+
+    private fun daybreakGet(value: Boolean) =
+        kotlinx.serialization.json.buildJsonObject {
+            put("value", kotlinx.serialization.json.JsonPrimitive(value))
+        }
+
+    @Test
+    fun setDaybreak_sendsProfileWideKey_optimisticThenConfirmed() =
+        testScope.runTest {
+            val gate = CompletableDeferred<JsonElement>()
+            val reqParams = mutableListOf<ConfigSetParams>()
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = { params ->
+                        reqParams.add(params)
+                        gate.await()
+                    },
+                    getRequest = { daybreakGet(false) },
+                )
+            customDelegate.openModelPicker()
+            advanceUntilIdle()
+
+            customDelegate.setDaybreak(true)
+            runCurrent()
+
+            assertTrue(uiState.value.daybreakEnabled)
+            assertTrue(uiState.value.daybreakPending)
+            assertEquals(1, reqParams.size)
+            assertEquals("daybreak", reqParams.first().key)
+            assertEquals("true", reqParams.first().value)
+            assertNull(reqParams.first().sessionId)
+
+            gate.complete(daybreakAck(true))
+            advanceUntilIdle()
+
+            assertTrue(uiState.value.daybreakEnabled)
+            assertFalse(uiState.value.daybreakPending)
+            assertNull(uiState.value.errorMessage)
+        }
+
+    @Test
+    fun setDaybreak_onFailure_restoresConfirmedAndSurfacesError() =
+        testScope.runTest {
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = { throw RuntimeException("4002 unknown config key: daybreak") },
+                    getRequest = { daybreakGet(true) },
+                )
+            customDelegate.openModelPicker()
+            advanceUntilIdle()
+            customDelegate.syncDaybreak()
+            advanceUntilIdle()
+            assertTrue(uiState.value.daybreakEnabled)
+
+            customDelegate.setDaybreak(false)
+            advanceUntilIdle()
+
+            assertTrue(uiState.value.daybreakEnabled)
+            assertFalse(uiState.value.daybreakPending)
+            assertTrue(uiState.value.errorMessage?.contains("4002") == true)
+        }
+
+    @Test
+    fun setDaybreak_rapidFlips_serializeInClickOrder() =
+        testScope.runTest {
+            val gates = mutableListOf<CompletableDeferred<JsonElement>>()
+            val reqParams = mutableListOf<ConfigSetParams>()
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = { params ->
+                        reqParams.add(params)
+                        val gate = CompletableDeferred<JsonElement>()
+                        gates.add(gate)
+                        gate.await()
+                    },
+                    getRequest = { daybreakGet(false) },
+                )
+            customDelegate.openModelPicker()
+            advanceUntilIdle()
+
+            customDelegate.setDaybreak(true)
+            customDelegate.setDaybreak(false)
+            runCurrent()
+
+            // Only the first write is on the wire; the second waits behind the mutex.
+            assertEquals(1, reqParams.size)
+            assertTrue(uiState.value.daybreakPending)
+
+            gates[0].complete(daybreakAck(true))
+            runCurrent()
+            assertEquals(2, reqParams.size)
+            assertEquals("false", reqParams[1].value)
+
+            gates[1].complete(daybreakAck(false))
+            advanceUntilIdle()
+
+            assertFalse(uiState.value.daybreakEnabled)
+            assertFalse(uiState.value.daybreakPending)
+        }
+
+    @Test
+    fun syncDaybreak_staleReadAfterWrite_doesNotUndoWrite() =
+        testScope.runTest {
+            val readGate = CompletableDeferred<JsonElement>()
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = { daybreakAck(true) },
+                    getRequest = { readGate.await() },
+                )
+            customDelegate.openModelPicker()
+            advanceUntilIdle()
+
+            customDelegate.syncDaybreak()
+            runCurrent()
+            customDelegate.setDaybreak(true)
+            advanceUntilIdle()
+            assertTrue(uiState.value.daybreakEnabled)
+
+            // The read started before the write; its stale `false` must be dropped.
+            readGate.complete(daybreakGet(false))
+            advanceUntilIdle()
+
+            assertTrue(uiState.value.daybreakEnabled)
+        }
+
+    @Test
+    fun syncDaybreak_unknownKeyOnOldServer_leavesStateUntouched() =
+        testScope.runTest {
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = { daybreakAck(false) },
+                    getRequest = { throw RuntimeException("4002 unknown config key: daybreak") },
+                )
+            customDelegate.openModelPicker()
+            advanceUntilIdle()
+
+            customDelegate.syncDaybreak()
+            advanceUntilIdle()
+
+            assertFalse(uiState.value.daybreakEnabled)
+            assertNull(uiState.value.errorMessage)
+        }
+
+    @Test
+    fun setDaybreak_withoutListedCatalog_sendsNothing() =
+        testScope.runTest {
+            var sent = 0
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = {
+                        sent++
+                        daybreakAck(true)
+                    },
+                    getRequest = { daybreakGet(false) },
+                )
+
+            // Catalog never loaded: daybreak is not listed for this scope.
+            customDelegate.setDaybreak(true)
+            advanceUntilIdle()
+
+            assertEquals(0, sent)
+            assertFalse(uiState.value.daybreakEnabled)
+            assertFalse(uiState.value.daybreakPending)
+        }
+
+    @Test
+    fun daybreak_scopeSwitch_resetsEnabledAndDropsLateAck() =
+        testScope.runTest {
+            val gate = CompletableDeferred<JsonElement>()
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = { gate.await() },
+                    getRequest = { daybreakGet(false) },
+                )
+            val observerJob = kotlinx.coroutines.Job()
+            customDelegate.attachScopeObserver(kotlinx.coroutines.CoroutineScope(testDispatcher + observerJob))
+            customDelegate.openModelPicker()
+            advanceUntilIdle()
+
+            customDelegate.setDaybreak(true)
+            runCurrent()
+            assertTrue(uiState.value.daybreakEnabled)
+
+            dataScope.value =
+                initialDataScope.copy(connectionProfileId = "conn-2", activeProfileId = "other")
+            advanceUntilIdle()
+            assertFalse(uiState.value.daybreakEnabled)
+
+            gate.complete(daybreakAck(true))
+            advanceUntilIdle()
+            assertFalse(uiState.value.daybreakEnabled)
+            observerJob.cancel()
+        }
+
+    @Test
+    fun setDaybreak_queuedWriteSurvivingScopeSwitch_isNotSent() =
+        testScope.runTest {
+            val gates = mutableListOf<CompletableDeferred<JsonElement>>()
+            val reqParams = mutableListOf<ConfigSetParams>()
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = { params ->
+                        reqParams.add(params)
+                        val gate = CompletableDeferred<JsonElement>()
+                        gates.add(gate)
+                        gate.await()
+                    },
+                    getRequest = { daybreakGet(false) },
+                )
+            val observerJob = kotlinx.coroutines.Job()
+            customDelegate.attachScopeObserver(kotlinx.coroutines.CoroutineScope(testDispatcher + observerJob))
+            customDelegate.openModelPicker()
+            advanceUntilIdle()
+
+            customDelegate.setDaybreak(true)
+            runCurrent()
+            customDelegate.setDaybreak(false)
+            runCurrent()
+            assertEquals(1, reqParams.size)
+
+            dataScope.value =
+                initialDataScope.copy(connectionProfileId = "conn-2", activeProfileId = "other")
+            runCurrent()
+
+            // The in-flight write finishes; the queued flip must not be decorated
+            // with the new profile and sent on its behalf.
+            gates[0].complete(daybreakAck(true))
+            advanceUntilIdle()
+
+            assertEquals(1, reqParams.size)
+            assertFalse(uiState.value.daybreakEnabled)
+            assertFalse(uiState.value.daybreakPending)
+            observerJob.cancel()
+        }
+
+    @Test
+    fun setDaybreak_oldScopeCompletion_doesNotClearNewScopePending() =
+        testScope.runTest {
+            val gates = mutableListOf<CompletableDeferred<JsonElement>>()
+            val customDelegate =
+                daybreakDelegate(
+                    setRequest = {
+                        val gate = CompletableDeferred<JsonElement>()
+                        gates.add(gate)
+                        gate.await()
+                    },
+                    getRequest = { daybreakGet(false) },
+                )
+            val observerJob = kotlinx.coroutines.Job()
+            customDelegate.attachScopeObserver(kotlinx.coroutines.CoroutineScope(testDispatcher + observerJob))
+            customDelegate.openModelPicker()
+            advanceUntilIdle()
+
+            customDelegate.setDaybreak(true)
+            runCurrent()
+            assertTrue(uiState.value.daybreakPending)
+
+            dataScope.value =
+                initialDataScope.copy(connectionProfileId = "conn-2", activeProfileId = "other")
+            advanceUntilIdle()
+
+            // New-scope flip queues behind the old write, which still holds the mutex.
+            customDelegate.setDaybreak(true)
+            runCurrent()
+
+            gates[0].complete(daybreakAck(true))
+            runCurrent()
+            assertTrue(uiState.value.daybreakPending)
+
+            gates[1].complete(daybreakAck(true))
+            advanceUntilIdle()
+
+            assertTrue(uiState.value.daybreakEnabled)
+            assertFalse(uiState.value.daybreakPending)
+            observerJob.cancel()
         }
 
     @Test
